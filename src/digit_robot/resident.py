@@ -14,13 +14,21 @@ from .voice import VoiceError
 from .dialogue import validate_answer
 
 
+SLOW_ADMISSION_SECONDS = 5.0
+
+
 class ResidentWorker:
-    def __init__(self, command: list[str], root: Path, logs: Path, timeout: float) -> None:
+    def __init__(self, command: list[str], root: Path, logs: Path, timeout: float,
+                 cancel_grace_seconds: float = 10.0) -> None:
         logs.mkdir(parents=True, exist_ok=True)
         self.timeout = timeout
+        self.cancel_grace_seconds = cancel_grace_seconds
         self.unhealthy = False
         self.calls: dict[str, Queue[dict[str, Any]]] = {}
         self.guard, self.writer, self.serial = Lock(), Lock(), Lock()
+        self.trace_lock = Lock()
+        self.trace_path = logs / 'worker-trace.jsonl'
+        self.started_at = time.monotonic()
         self.startup: Queue[dict[str, Any]] = Queue()
         self.stderr = (logs / 'worker.stderr.log').open('a', encoding='utf-8')
         env = {**os.environ, 'PYTHONPATH': str(root / 'src'), 'PYTHONUTF8': '1',
@@ -71,27 +79,66 @@ class ResidentWorker:
                 self.unhealthy = True
                 raise VoiceError('worker_failed', '模型RPC通道不可用', 502) from error
 
+    def _trace(self, event: str, **fields: Any) -> None:
+        """Stage timings only; request IDs are opaque and no prompt/reply content is written."""
+        try:
+            with self.trace_lock:
+                with self.trace_path.open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps({'event': event, 'at_ms': round((time.monotonic() - self.started_at) * 1000, 3), **fields}, ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+
+    def _cancel_and_ack(self, request_id: str, inbox: Queue[dict[str, Any]]) -> bool:
+        """Send cancel and wait for the worker's done. An unacked cancel means the worker is wedged."""
+        try:
+            self._send({'op': 'cancel', 'id': request_id})
+            self._trace('cancel_sent', request=request_id)
+        except (OSError, VoiceError):
+            self.unhealthy = True
+            self._trace('cancel_send_failed', request=request_id)
+            return False
+        deadline = time.monotonic() + self.cancel_grace_seconds
+        while time.monotonic() < deadline:
+            try:
+                value = inbox.get(timeout=.05)
+            except Empty:
+                continue
+            if value.get('event') == 'done':
+                self._trace('cancel_acked', request=request_id)
+                return True
+            # Late text/result/error events are discarded; nothing is logged from them.
+        self.unhealthy = True
+        self._trace('cancel_unacked', request=request_id)
+        return False
+
     def stream(self, payload: dict[str, Any], cancel: Event) -> Iterator[dict[str, Any]]:
         started = time.monotonic()
         while not self.serial.acquire(timeout=.05):
-            if cancel.is_set() or time.monotonic() - started > self.timeout:
+            waited = time.monotonic() - started
+            if waited > SLOW_ADMISSION_SECONDS:
+                # A single GPU turn holds this slot; a slot busy this long is stale.
+                self.unhealthy = True
+            if cancel.is_set() or waited > self.timeout:
                 if not cancel.is_set():
                     self.unhealthy = True
                 raise VoiceError('turn_cancelled' if cancel.is_set() else 'stage_timeout',
                                  '轮次已取消' if cancel.is_set() else '常驻模型阶段超时', 409 if cancel.is_set() else 504)
+        self._trace('admission', wait_ms=round((time.monotonic() - started) * 1000, 3))
         try:
             request_id = str(uuid.uuid4())
             inbox: Queue[dict[str, Any]] = Queue()
             with self.guard:
                 self.calls[request_id] = inbox
-            finished = False
+            finished = cancel_attempted = first_event = False
             try:
                 self._send({'op': 'call', 'id': request_id, 'payload': payload})
+                self._trace('call_sent', request=request_id)
                 while True:
                     if cancel.is_set() or time.monotonic() - started > self.timeout:
                         if not cancel.is_set():
                             self.unhealthy = True
-                        self._send({'op': 'cancel', 'id': request_id})
+                        self._cancel_and_ack(request_id, inbox)
+                        cancel_attempted = True
                         raise VoiceError('turn_cancelled' if cancel.is_set() else 'stage_timeout',
                                          '轮次已取消' if cancel.is_set() else '常驻模型阶段超时', 409 if cancel.is_set() else 504)
                     try:
@@ -100,18 +147,21 @@ class ResidentWorker:
                         continue
                     if value['event'] == 'done':
                         finished = True
+                        self._trace('done', request=request_id)
                         return
                     if value['event'] == 'error':
                         raise VoiceError('worker_failed', value.get('message', '模型执行失败'), 502)
+                    if not first_event:
+                        first_event = True
+                        self._trace('first_event', request=request_id, kind=value['event'])
                     yield value
             finally:
-                if not finished:
-                    try:
-                        self._send({'op': 'cancel', 'id': request_id})
-                    except (OSError, VoiceError):
-                        pass
+                # A closed consumer (GeneratorExit) also has to release the worker, not just the lock.
+                if not finished and not cancel_attempted:
+                    self._cancel_and_ack(request_id, inbox)
                 with self.guard:
                     self.calls.pop(request_id, None)
+                self._trace('released', request=request_id, unhealthy=self.unhealthy)
         finally:
             self.serial.release()
 

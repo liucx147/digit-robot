@@ -9,6 +9,8 @@ from threading import Event, Lock, Thread
 import time
 from typing import Any
 
+from .transformers_backend import GenerationStuck
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -114,6 +116,13 @@ def main() -> None:
             if not cancel.is_set() and result:
                 emit({'id': request_id, 'event': 'result', **result,
                       'inference_ms': (time.perf_counter() - before) * 1000})
+        except GenerationStuck as error:
+            # A generation thread that ignored cancellation leaves CUDA/model state unusable;
+            # exit so the parent restarts this role instead of serving a wedged process.
+            print(f'{request_id}: GenerationStuck: {error}', file=sys.stderr, flush=True)
+            emit({'id': request_id, 'event': 'error', 'message': '生成线程无法终止，进程将退出以便重载'})
+            emit({'id': request_id, 'event': 'done'})
+            os._exit(70)
         except Exception as error:
             print(f'{request_id}: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
             emit({'id': request_id, 'event': 'error', 'message': f'{args.role} 模型执行失败，请查看worker日志'})
