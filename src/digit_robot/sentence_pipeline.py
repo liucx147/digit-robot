@@ -9,7 +9,7 @@ from threading import Event, Thread
 import time
 from typing import Any
 
-from .reply_stream import STREAM_PROMPT, reply_records
+from .reply_stream import STREAM_PROMPT, history_messages, reply_records, stream_answer
 from .voice import VoiceError, VoiceModels, VoicePipeline, wav_info
 
 
@@ -79,7 +79,7 @@ class SentencePipeline(VoicePipeline):
                 raise VoiceError('invalid_text', '需要1至2000字的有效文本', 422)
             yield event('transcript', transcript=text)
             self._phase(session, epoch, 'generating')
-            messages = [{'role': 'system', 'content': STREAM_PROMPT + context}, *history, {'role': 'user', 'content': text}]
+            messages = [{'role': 'system', 'content': STREAM_PROMPT + context}, *history_messages(history, streaming=True), {'role': 'user', 'content': text}]
             pending: Queue[Any] = Queue(maxsize=2)
 
             def put(value: Any) -> bool:
@@ -184,7 +184,7 @@ class SentencePipeline(VoicePipeline):
                 self._phase(session, epoch, 'ready')
                 answer = {'user_emotion': metadata['user_emotion'], 'reply': ''.join(sentences), 'expression_intent': metadata['expression_intent']}
                 session.history = self.recent_history([*history, {'role': 'user', 'content': text},
-                                   {'role': 'assistant', 'content': json.dumps(answer, ensure_ascii=False)}])
+                                   {'role': 'assistant', 'content': stream_answer(answer, sentences)}])
             timings['all_audio_ready_ms'] = timings['total_ms'] = elapsed()
             timings['tts_ms'] = sum(segment['synth_ms'] for segment in segments)
             result = event('done', **answer, status='ok', audio_segments=segments, timings_ms=timings)

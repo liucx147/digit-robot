@@ -60,7 +60,8 @@ class _DialogueBackend:
         self.models, self.output_dir, self.cancel = models, output_dir, cancel
 
     def generate(self, messages: list[dict[str, str]]) -> str:
-        return self.models.generate(messages, self.output_dir, self.cancel)
+        from .reply_stream import history_messages
+        return self.models.generate(history_messages(messages, streaming=False), self.output_dir, self.cancel)
 
 
 class VoicePipeline:

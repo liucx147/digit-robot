@@ -182,3 +182,15 @@ def test_disconnected_limiter_waiter_returns_http_capacity(tmp_path: Path,monkey
         finally:
             release.set();first.result(timeout=3)
         assert admitted, 'disconnected v1 request retained the HTTP admission slot while waiting for a limiter'
+
+def test_history_uses_the_requested_output_protocol_across_versions(tmp_path: Path):
+    from digit_robot.reply_stream import reply_records
+    models=Models();pipeline=SentencePipeline(models,tmp_path)
+    sid=pipeline.create_session()['session_id']
+    for version in ['v1','v2','v1','v2']:
+        if version=='v1':pipeline.turn(sid,0,text='你好')
+        else:assert list(pipeline.stream_turn(sid,0,text='你好'))[-1]['type']=='done'
+        for message in models.inputs[-1]:
+            if message['role']=='assistant':
+                if version=='v1':assert 'reply' in json.loads(message['content'])
+                else:assert list(reply_records([message['content']]))[0]['type']=='meta'
