@@ -3,6 +3,11 @@ from typing import Any, cast
 from collections.abc import Iterator
 from queue import Empty
 from threading import Event, Thread
+import time
+
+
+class GenerationStuck(RuntimeError):
+    """The generation thread ignored cancellation; the worker process is no longer trustworthy."""
 
 
 class TransformersBackend:
@@ -64,6 +69,7 @@ class TransformersBackend:
 
         thread = Thread(target=produce)
         thread.start()
+        cancel_deadline: float | None = None
         try:
             while True:
                 try:
@@ -71,6 +77,13 @@ class TransformersBackend:
                 except Empty:
                     if not thread.is_alive():
                         break
+                    # Cancellation is cooperative; bound the drain so a stuck generation
+                    # thread cannot hold the worker's main loop forever.
+                    if cancel.is_set():
+                        if cancel_deadline is None:
+                            cancel_deadline = time.monotonic() + 5.0
+                        elif time.monotonic() > cancel_deadline:
+                            break
                     continue
                 except StopIteration:
                     break
@@ -80,4 +93,6 @@ class TransformersBackend:
                 raise failures[0]
         finally:
             cancel.set()
-            thread.join()
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                raise GenerationStuck('生成线程未在取消后退出')
