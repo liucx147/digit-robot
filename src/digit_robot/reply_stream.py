@@ -64,7 +64,7 @@ def reply_records(chunks: Iterable[str]) -> Iterator[dict[str, Any]]:
         if value.get('type') != 'sentence' or not isinstance(text, str) or not text.strip():
             raise ValueError('需要非空完整分句')
         text = text.strip()
-        if len(text) > (24 if count == 0 else 36) or characters + len(text) > 80 or count >= 3:
+        if len(text) > (24 if count == 0 else 36) or characters + len(text) > 80:
             raise ValueError('回复超出分句或总长度限制')
         if text[-1] not in '。！？!?':
             raise ValueError('分句未在完整句子边界结束')
@@ -79,7 +79,12 @@ def reply_records(chunks: Iterable[str]) -> Iterator[dict[str, Any]]:
         while '\n' in buffer:
             line, buffer = buffer.split('\n', 1)
             if line.strip():
-                yield parse(line)
+                record = parse(line)
+                yield record
+                # A valid three-sentence reply is complete; extra sentences are ignored
+                # instead of failing the turn, and generation stops early.
+                if record['type'] == 'sentence' and count >= 3:
+                    return
     if buffer.strip():
         yield parse(buffer)
     if not metadata or not count:
