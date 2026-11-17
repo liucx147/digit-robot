@@ -224,12 +224,12 @@ def test_stop_during_tts_rejects_late_audio_and_single_gpu_is_exclusive(tmp_path
         assert entered.wait(5)
         try:
             uid = client.get(f"/v1/sessions/{sid}").json()["utterance_id"]
-            busy = client.post(f"/v1/sessions/{other}/text", json={"text": "你好", "session_epoch": 0})
-            assert busy.status_code == 409 and busy.json()["code"] == "gpu_busy"
+            queued = executor.submit(client.post, f"/v1/sessions/{other}/text", json={"text": "你好", "session_epoch": 0})
             client.post(f"/v1/sessions/{sid}/stop")
         finally:
             release.set()
         assert pending.result(timeout=5).status_code == 409
+        assert queued.result(timeout=5).status_code == 200
     assert client.get(f"/v1/sessions/{sid}/turns/{uid}/audio").status_code == 404
     assert client.post(f"/v1/sessions/{other}/text", json={"text": "你好", "session_epoch": 0}).status_code == 200
 

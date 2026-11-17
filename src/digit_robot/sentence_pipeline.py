@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from queue import Empty, Full, Queue
-from threading import Thread
+from threading import Event, Thread
 import time
 from typing import Any
 
@@ -21,7 +21,7 @@ class SentencePipeline(VoicePipeline):
         self.tts_workers = tts_workers
 
     def stream_turn(self, session_id: str, epoch: int, *, text: str | None = None,
-                    audio: bytes | None = None) -> Iterator[dict[str, Any]]:
+                    audio: bytes | None = None, cancelled: Event | None = None) -> Iterator[dict[str, Any]]:
         acquired = False
         cancel = None
         producer = None
@@ -46,16 +46,20 @@ class SentencePipeline(VoicePipeline):
         try:
             # Admission and epoch allocation share the old API's cancellation boundary.
             import uuid
-            from threading import Event
+            cancel = cancelled if cancelled is not None else Event()
+            with closing(self._admit(session_id, epoch, cancel)) as admission:
+                for position in admission:
+                    yield event('queued', position=position)
+            acquired = True
+            timings['queue_wait_ms'] = elapsed()
             with self.lock:
                 session = self._session(session_id)
                 if session.epoch != epoch:
                     raise VoiceError('stale_epoch', '会话代次已过期', 409)
                 context = self.profile_context(session)
-                if not self.gpu.acquire(blocking=False):
-                    raise VoiceError('gpu_busy', '单卡正在处理另一轮', 409)
-                acquired = True
-                session.cancel = cancel = Event()
+                if cancel.is_set():
+                    raise VoiceError('turn_cancelled', '请求已断开', 409)
+                session.cancel = cancel
                 utterance_id = session.utterance_id = str(uuid.uuid4())
                 history = list(session.history)
                 session.error = None
@@ -179,8 +183,8 @@ class SentencePipeline(VoicePipeline):
             with self.lock:
                 self._phase(session, epoch, 'ready')
                 answer = {'user_emotion': metadata['user_emotion'], 'reply': ''.join(sentences), 'expression_intent': metadata['expression_intent']}
-                session.history = [*history, {'role': 'user', 'content': text},
-                                   {'role': 'assistant', 'content': json.dumps(answer, ensure_ascii=False)}]
+                session.history = self.recent_history([*history, {'role': 'user', 'content': text},
+                                   {'role': 'assistant', 'content': json.dumps(answer, ensure_ascii=False)}])
             timings['all_audio_ready_ms'] = timings['total_ms'] = elapsed()
             timings['tts_ms'] = sum(segment['synth_ms'] for segment in segments)
             result = event('done', **answer, status='ok', audio_segments=segments, timings_ms=timings)

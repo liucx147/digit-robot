@@ -88,6 +88,12 @@ export function createVoiceClient(baseUrl) {
         if (!current(stamp, sid, epoch)) return;
         const value = JSON.parse(line);
         if (value.type === 'error' && value.session_id === sid && value.session_epoch === epoch) throw new Error(value.message || '分句请求失败');
+        if (value.type === 'queued') {
+          if (uid || value.session_id !== sid || value.session_epoch !== epoch || value.utterance_id !== null || !Number.isInteger(value.position) || value.position < 1 || value.position > 128) throw new Error('排队会话或位置无效');
+          armDeadline();
+          await onEvent(value);
+          return;
+        }
         if (done || value.session_id !== sid || value.session_epoch !== epoch || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.utterance_id || '')) throw new Error('分句会话或代次无效');
         if (value.type === 'start') { if (uid) throw new Error('重复的分句轮次'); uid = value.utterance_id; }
         else if (!uid || uid !== value.utterance_id) throw new Error('分句发言标识不匹配');

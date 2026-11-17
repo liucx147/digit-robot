@@ -70,13 +70,16 @@ def test_first_segment_crosses_real_http_before_llm_finishes_and_stop_expires_it
                 assert not models.completed.is_set(), 'first audio cannot wait for full generation'
                 assert client.get(event['audio']['url']).content == wav_bytes()
                 other = client.post('/v1/sessions').json()['session_id']
-                busy = client.post(f'/v2/sessions/{other}/text', json={'text':'另一个用户', 'session_epoch':0})
-                assert json.loads(busy.text)['code'] == 'gpu_busy'
+                executor = ThreadPoolExecutor(max_workers=1)
+                queued = executor.submit(client.post, f'/v2/sessions/{other}/text', json={'text':'另一个用户', 'session_epoch':0})
                 stopped = client.post(f'/v1/sessions/{sid}/stop').json()
                 assert stopped['session_epoch'] == 1
                 assert client.get(event['audio']['url']).status_code == 410
                 remaining = list(events)
                 assert remaining[-1]['type'] == 'error' and remaining[-1]['code'] == 'turn_cancelled'
+                models.release.set()
+                assert json.loads(queued.result(timeout=5).text.splitlines()[-1])['type'] == 'done'
+                executor.shutdown()
         finally:
             models.release.set()
 

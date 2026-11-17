@@ -1,6 +1,7 @@
 """One GPU turn at a time, with epoch-checked publication and local WAV output."""
 
 from dataclasses import dataclass, field
+from collections.abc import Generator
 import json
 from pathlib import Path
 from threading import Event, Lock, RLock
@@ -68,6 +69,8 @@ class VoicePipeline:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[str, Session] = {}
         self.lock, self.gpu = RLock(), Lock()
+        self.waiters: list[object] = []
+        self.queue_limit, self.queue_timeout = 128, 900.0
         from .profiles import ProfileStore
         self.profiles = ProfileStore(profiles_db or self.output_dir / 'profiles.sqlite3')
 
@@ -148,8 +151,53 @@ class VoicePipeline:
                 raise VoiceError("turn_cancelled", "该轮次已停止或过期", 409)
             session.state = state
 
+    def _admit(self, session_id: str, epoch: int, cancel: Event) -> Generator[int, None, None]:
+        ticket = object()
+        started = time.monotonic()
+        with self.lock:
+            if self._session(session_id).epoch != epoch:
+                raise VoiceError('stale_epoch', '请读取最新会话代次', 409, session_epoch=self._session(session_id).epoch)
+            if len(self.waiters) >= self.queue_limit:
+                raise VoiceError('queue_full', '请求队列已满，请稍后重试', 429)
+            self.waiters.append(ticket)
+        try:
+            while True:
+                with self.lock:
+                    session = self._session(session_id)
+                    if cancel.is_set() or session.epoch != epoch:
+                        raise VoiceError('turn_cancelled', '排队轮次已停止或过期', 409)
+                    if time.monotonic() - started >= self.queue_timeout:
+                        raise VoiceError('queue_timeout', '排队等待超时，请重试', 504)
+                    if self.waiters[0] is ticket and self.gpu.acquire(blocking=False):
+                        self.waiters.pop(0)
+                        return
+                    position = self.waiters.index(ticket) + 1
+                yield position
+                cancel.wait(.25)
+        finally:
+            with self.lock:
+                if ticket in self.waiters:
+                    self.waiters.remove(ticket)
+
+    @staticmethod
+    def recent_history(history: list[dict[str, str]]) -> list[dict[str, str]]:
+        history = history[-24:]
+        while len(history) > 2 and sum(len(item['content']) for item in history) > 8000:
+            history = history[2:]
+        return history
+
     def turn(self, session_id: str, epoch: int, *, text: str | None = None,
              audio: bytes | None = None, cancelled: Event | None = None) -> dict[str, Any]:
+        cancelled = cancelled if cancelled is not None else Event()
+        for _ in self._admit(session_id, epoch, cancelled):
+            pass
+        try:
+            return self._turn(session_id, epoch, text=text, audio=audio, cancelled=cancelled)
+        finally:
+            self.gpu.release()
+
+    def _turn(self, session_id: str, epoch: int, *, text: str | None = None,
+              audio: bytes | None = None, cancelled: Event | None = None) -> dict[str, Any]:
         if text is not None and (not text.strip() or len(text) > 2000):
             raise VoiceError("invalid_text", "文本必须为 1–2000 字")
         with self.lock:
@@ -159,8 +207,6 @@ class VoicePipeline:
             if epoch != session.epoch:
                 raise VoiceError("stale_epoch", "请读取最新会话代次", 409, session_epoch=session.epoch)
             context = self.profile_context(session)
-            if not self.gpu.acquire(blocking=False):
-                raise VoiceError("gpu_busy", "单卡正在处理另一轮，请稍后重试", 409)
             session.cancel = cancelled if cancelled is not None else Event()
             cancel = session.cancel
             utterance_id = str(uuid.uuid4())
@@ -203,7 +249,7 @@ class VoicePipeline:
                       "timings_ms": {**timings, "total_ms": (time.perf_counter() - started) * 1000}}
             with self.lock:
                 self._phase(session, epoch, "ready")
-                session.history = dialogue.history
+                session.history = self.recent_history(dialogue.history)
                 session.audio[utterance_id] = (epoch, path)
                 (folder / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             return result
@@ -218,8 +264,6 @@ class VoicePipeline:
             if folder.exists():
                 (folder / "error.json").write_text(json.dumps({**failure.body, "diagnostic": str(error)}, ensure_ascii=False), encoding="utf-8")
             raise failure from error
-        finally:
-            self.gpu.release()
 
     def audio_file(self, session_id: str, utterance_id: str) -> Path:
         with self.lock:

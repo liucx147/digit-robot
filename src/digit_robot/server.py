@@ -4,7 +4,8 @@ from typing import Any
 from pathlib import Path
 import json
 import asyncio
-from threading import Event
+from threading import BoundedSemaphore, Event
+from anyio import CapacityLimiter, to_thread
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,6 +39,9 @@ class _ProfileCacheControl:
 def create_app(pipeline: VoicePipeline, origins: list[str] | None = None,
                web_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Digit Robot A/B Voice API", version="0.2.0", docs_url=None, redoc_url=None)
+    # Include executor backlog in the bound, not just threads already waiting.
+    http_slots = BoundedSemaphore(pipeline.queue_limit + 1)
+    inference_limiter = CapacityLimiter(16)
     app.add_middleware(CORSMiddleware, allow_origins=origins or [],
                        allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Content-Type", "X-Session-Epoch"])
     app.add_middleware(_ProfileCacheControl)
@@ -108,12 +112,19 @@ def create_app(pipeline: VoicePipeline, origins: list[str] | None = None,
         return await run_in_threadpool(pipeline.bind_profile, session_id, epoch, data['profile_id'])
 
     def streamed(session_id: str, epoch: int, **input: Any) -> StreamingResponse:
-        events = getattr(pipeline, 'stream_turn')(session_id, epoch, **input)
+        cancelled = Event()
+        events = getattr(pipeline, 'stream_turn')(session_id, epoch, cancelled=cancelled, **input)
         async def body():
+            reserved = False
             terminal = False
             owner = None
             pending = None
             try:
+                reserved = http_slots.acquire(blocking=False)
+                if not reserved:
+                    terminal = True
+                    yield json.dumps({'type':'error','session_id':session_id,'session_epoch':epoch,'utterance_id':None,'code':'queue_full','message':'请求队列已满，请稍后重试'}) + '\n'
+                    return
                 while True:
                     pending = asyncio.get_running_loop().run_in_executor(None, next, events, None)
                     value = await asyncio.shield(pending)
@@ -125,6 +136,8 @@ def create_app(pipeline: VoicePipeline, origins: list[str] | None = None,
                         terminal = True
                     yield json.dumps(value, ensure_ascii=False) + '\n'
             finally:
+                if not terminal:
+                    cancelled.set()
                 if not terminal and owner is not None:
                     with pipeline.lock:
                         current = pipeline.status(session_id)
@@ -133,19 +146,35 @@ def create_app(pipeline: VoicePipeline, origins: list[str] | None = None,
                 # The cooperative model cancellation lets an in-flight next() finish.
                 # Closing only afterward avoids closing a generator running on another thread.
                 async def close_iterator():
-                    if pending is not None:
-                        await pending
-                    events.close()
+                    try:
+                        if pending is not None:
+                            await pending
+                        events.close()
+                    finally:
+                        if reserved:
+                            http_slots.release()
                 asyncio.create_task(close_iterator())
         return StreamingResponse(body(),
                                  media_type='application/x-ndjson', headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
     async def disconnected_turn(request: Request, session_id: str, epoch: int, **input: Any) -> Any:
+        if not http_slots.acquire(blocking=False):
+            raise VoiceError('queue_full', '请求队列已满，请稍后重试', 429)
         cancelled = Event()
-        call = asyncio.create_task(run_in_threadpool(pipeline.turn, session_id, epoch, cancelled=cancelled, **input))
+        thread_started = Event()
+        async def invoke():
+            def execute():
+                thread_started.set()
+                return pipeline.turn(session_id, epoch, cancelled=cancelled, **input)
+            return await to_thread.run_sync(
+                execute, limiter=inference_limiter)
+        call = asyncio.create_task(invoke())
+        call.add_done_callback(lambda _: http_slots.release())
 
         def abandon() -> None:
             cancelled.set()
+            if not thread_started.is_set():
+                call.cancel()
             with pipeline.lock:
                 session = pipeline.sessions.get(session_id)
                 if session is not None and session.epoch == epoch and session.cancel is cancelled:
