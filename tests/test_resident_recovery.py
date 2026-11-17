@@ -1,6 +1,7 @@
 """A cancelled worker that never acknowledges must not disable the next turn."""
 import json
 import sys
+import time
 from pathlib import Path
 from threading import Event, Timer
 
@@ -195,3 +196,61 @@ for line in sys.stdin:
         assert [value['event'] for value in events] == ['text']
     finally:
         models.close()
+
+
+FAST = """
+import json, sys
+print(json.dumps({"event": "ready", "role": "fake", "pid": 0, "load_count": 1}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    operation, request_id = request.get("op"), request.get("id")
+    if operation == "call":
+        print(json.dumps({"id": request_id, "event": "text", "text": "x"}), flush=True)
+        print(json.dumps({"id": request_id, "event": "done"}), flush=True)
+    elif operation == "shutdown":
+        break
+"""
+
+
+def test_watchdog_restarts_a_dead_worker_without_a_request(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import digit_robot.resident as resident
+    from digit_robot.process_models import RuntimeConfig
+
+    script = tmp_path / 'fast_worker.py'
+    script.write_text(FAST, encoding='utf-8')
+
+    def fake_worker(command, root, logs, timeout, **kwargs):
+        return ResidentWorker([sys.executable, str(script)], root, logs, timeout,
+                              cancel_grace_seconds=.3)
+
+    monkeypatch.setattr(resident, 'ResidentWorker', fake_worker)
+    config = RuntimeConfig(Path.cwd(), sys.executable, sys.executable, sys.executable,
+                           'llm', 'asr', 'tts', 5)
+    models = resident.ResidentModels(config, tmp_path / 'logs',
+                                     recovery_interval_seconds=.1,
+                                     restart_limit=3, restart_window_seconds=5)
+    try:
+        old = models.workers['llm']
+        old.process.kill()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and models.restart_counts['llm'] == 0:
+            time.sleep(.05)
+        assert models.restart_counts['llm'] == 1
+        assert models.workers['llm'] is not old
+        assert models.workers['llm'].process.poll() is None
+    finally:
+        models.close()
+
+
+def test_restart_limiter_blocks_a_storm() -> None:
+    import digit_robot.resident as resident
+
+    models = object.__new__(resident.ResidentModels)
+    models.restart_window = {'llm': []}
+    models.restart_limit = 2
+    models.restart_window_seconds = 60
+    assert models._may_restart('llm') is True
+    models._note_restart('llm')
+    models._note_restart('llm')
+    assert models._may_restart('llm') is False

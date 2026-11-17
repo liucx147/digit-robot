@@ -186,12 +186,21 @@ class ResidentWorker:
 
 
 class ResidentModels:
-    def __init__(self, config: RuntimeConfig, logs: Path, tts_workers: int = 1) -> None:
+    def __init__(self, config: RuntimeConfig, logs: Path, tts_workers: int = 1, *,
+                 recovery_interval_seconds: float = 10.0, restart_limit: int = 3,
+                 restart_window_seconds: float = 60.0) -> None:
         if tts_workers not in (1, 2):
             raise ValueError('TTS worker count must be one or two')
         self.config = config
         self.logs = logs
         self.recovery_lock = Lock()
+        self.recovery_stop = Event()
+        self.recovery_interval = recovery_interval_seconds
+        self.restart_limit = restart_limit
+        self.restart_window_seconds = restart_window_seconds
+        self.restart_window: dict[str, list[float]] = {}
+        self.recovery_thread: Thread | None = None
+        self.started_at = time.monotonic()
         self.worker_commands: dict[str, list[str]] = {}
         self.restart_counts: dict[str, int] = {}
         self.workers: dict[str, ResidentWorker] = {}
@@ -204,11 +213,14 @@ class ResidentModels:
                 self.worker_commands[name] = [getattr(config, f'{role}_python'), '-m',
                     'digit_robot.resident_worker', '--role', role, '--model-dir', getattr(config, f'{role}_model')]
                 self.restart_counts[name] = 0
+                self.restart_window[name] = []
                 self.workers[name] = ResidentWorker(self.worker_commands[name],
                     config.project_root, logs / name, config.stage_timeout_seconds)
                 if role == 'tts':
                     self.tts_pool.put(name)
             self._save_ready()
+            self.recovery_thread = Thread(target=self._recover_loop, daemon=True)
+            self.recovery_thread.start()
         except Exception:
             self.close()
             raise
@@ -231,6 +243,66 @@ class ResidentModels:
                 self._save_ready()
                 return replacement
             return worker
+
+    @staticmethod
+    def _idle(worker: ResidentWorker) -> bool:
+        with worker.guard:
+            if worker.calls:
+                return False
+        if not worker.serial.acquire(blocking=False):
+            return False
+        worker.serial.release()
+        return True
+
+    def _may_restart(self, name: str) -> bool:
+        now = time.monotonic()
+        recent = [started for started in self.restart_window[name] if now - started < self.restart_window_seconds]
+        self.restart_window[name] = recent
+        return len(recent) < self.restart_limit
+
+    def _note_restart(self, name: str) -> None:
+        self.restart_window[name].append(time.monotonic())
+
+    def _log_recovery(self, name: str, outcome: str) -> None:
+        try:
+            with (self.logs / 'recovery.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'at_ms': round((time.monotonic() - self.started_at) * 1000, 3),
+                                         'worker': name, 'outcome': outcome,
+                                         'restart_count': self.restart_counts.get(name, 0)}, ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+
+    def _recover_one(self, name: str) -> None:
+        worker = self.workers[name]
+        if worker.process.poll() is None and not worker.unhealthy:
+            return
+        if not self._idle(worker):
+            return
+        if not self._may_restart(name):
+            self._log_recovery(name, 'throttled')
+            return
+        with self.recovery_lock:
+            worker = self.workers[name]
+            if worker.process.poll() is None and not worker.unhealthy:
+                return
+            if not self._idle(worker):
+                return
+            worker.close(force=True)
+            replacement = ResidentWorker(self.worker_commands[name], self.config.project_root,
+                                         self.logs / name, self.config.stage_timeout_seconds)
+            self.workers[name] = replacement
+            self.restart_counts[name] += 1
+            self._note_restart(name)
+            self._save_ready()
+            self._log_recovery(name, 'restarted')
+
+    def _recover_loop(self) -> None:
+        while not self.recovery_stop.wait(self.recovery_interval):
+            for name in list(self.workers):
+                try:
+                    self._recover_one(name)
+                except Exception:
+                    self._log_recovery(name, 'error')
 
     def _result(self, role: str, payload: dict[str, Any], cancel: Event) -> dict[str, Any]:
         result = None
@@ -278,5 +350,9 @@ class ResidentModels:
         return Path(result['audio_path'])
 
     def close(self) -> None:
+        self.recovery_stop.set()
+        thread = self.recovery_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2)
         for worker in self.workers.values():
             worker.close()
