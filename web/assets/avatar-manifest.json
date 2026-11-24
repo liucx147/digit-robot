@@ -1,13 +1,15 @@
 {
   "name": "实体三维头部",
-  "version": "solid-v1",
+  "version": "solid-v2",
   "type": "solid-head",
   "file": "../solid-head.js",
-  "sha256": "5589660f42f67e7d5bd6e13b8248216ecbeaaaa14607da84cecced3a7e5afad6",
+  "sha256": "28f958cdc04577a159a1b124d5ddd58ae07366547d64d5120f02dc718b0578ff",
   "headBone": "Head",
   "parameters": {
     "jawOpen": "jawOpen",
     "smile": "smile",
+    "mouthWide": "mouthWide",
+    "mouthRound": "mouthRound",
     "blink": "blink"
   },
   "gaze": {

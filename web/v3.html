@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地数字人 V3</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js"}}</script>
+</head>
+<body>
+<main>
+  <h1>本地数字人 V3</h1>
+  <div class="stage" id="avatar-stage" hidden>
+    <canvas id="avatar" tabindex="0" aria-label="三维数字人头部"></canvas>
+    <nav class="avatar-view" aria-label="三维视角">
+      <button type="button" data-view="0">正面</button>
+      <button type="button" data-view="90">侧面</button>
+      <button type="button" data-view="reset">复位</button>
+    </nav>
+    <output id="view-label" aria-label="当前三维视角"></output>
+  </div>
+  <p id="avatar-status" role="status"></p>
+  <section class="controls" aria-label="实时语音会话">
+    <details id="profiles" hidden>
+      <summary>本地档案与记忆</summary>
+      <label for="profile">选择档案</label>
+      <select id="profile"><option value="">匿名</option></select>
+      <form id="create-profile">
+        <label for="profile-name">新档案名称</label>
+        <input id="profile-name" maxlength="80" required>
+        <button type="submit">创建档案</button>
+      </form>
+      <form id="profile-preferences" hidden>
+        <label for="preferred-name">称呼</label>
+        <input id="preferred-name" maxlength="80">
+        <label for="communication-style">交流偏好</label>
+        <textarea id="communication-style" rows="2" maxlength="500"></textarea>
+        <button type="submit">保存偏好</button>
+      </form>
+      <form id="profile-memory" hidden>
+        <label for="memory-note">授权长期记忆</label>
+        <textarea id="memory-note" rows="2" maxlength="500"></textarea>
+        <button type="submit">保存记忆</button>
+        <button type="button" id="clear-memory">删除这条记忆</button>
+      </form>
+      <p id="profile-status" role="status"></p>
+    </details>
+    <div class="buttons">
+      <button type="button" id="connect">连接</button>
+      <button type="button" id="microphone" disabled aria-pressed="false">打开麦克风</button>
+      <button type="button" id="stop" disabled>停止回复</button>
+      <button type="button" id="disconnect" disabled>断开</button>
+    </div>
+    <p id="status" role="status">尚未连接。</p>
+    <label for="transcript">转录</label>
+    <p id="transcript" aria-live="polite"></p>
+    <form id="text-form">
+      <label for="text">发送文字</label>
+      <textarea id="text" rows="2" maxlength="2000" required></textarea>
+      <button type="submit" id="send" disabled>发送</button>
+    </form>
+    <p id="reply" aria-live="polite" aria-label="数字人回复"></p>
+    <audio id="voice-audio" autoplay aria-label="数字人语音"></audio>
+  </section>
+</main>
+<script type="module" src="./v3/app.js"></script>
+</body>
+</html>

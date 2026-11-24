@@ -1,0 +1,15 @@
+{
+  "name": "digit-robot-v3-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild sdk.js --bundle --format=esm --target=es2022 --minify --outfile=../dist/v3-sdk.js"
+  },
+  "dependencies": {
+    "@pipecat-ai/client-js": "1.16.0",
+    "@pipecat-ai/small-webrtc-transport": "1.11.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.3"
+  }
+}

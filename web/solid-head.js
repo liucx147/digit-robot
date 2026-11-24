@@ -48,6 +48,16 @@ export function createSolidHead() {
   addMorphs(geometry, {
     jawOpen:(x,y,z)=>[x,y-(z>0?.12*Math.max(0,Math.min(1,(-y-.40)/.55)):0),z],
     smile:(x,y,z)=>[x,y+(z>0?.045*gaussian(Math.abs(x),y,.24,-.46,.15,.12):0),z],
+    mouthWide:(x,y,z)=>{
+      if(z<=0) return [x,y,z];
+      const g=gaussian(Math.abs(x),y,.24,-.46,.16,.10);
+      return [x*(1+.14*g),y,z-.008*g];
+    },
+    mouthRound:(x,y,z)=>{
+      if(z<=0) return [x,y,z];
+      const g=gaussian(Math.abs(x),y,.24,-.46,.16,.10);
+      return [x*(1-.20*g),y,z+.012*g];
+    },
     blink:(x,y,z)=>[x,y,z],
   });
   const head=mesh(geometry,clay);head.name='Head';
@@ -80,26 +90,26 @@ export function createSolidHead() {
   }
   const cavity=ellipsoid(root,recess,[0,-.468,.645],[.235,.012,.014]);
   function lip(upper) {
-    function shape(jaw,smile) {
+    function shape(jaw,smile,wide,round) {
       const points=[];
       for(let i=0;i<=24;i++) {
-        const t=i/24*2-1, x=t*.238;
+        const t=i/24*2-1, x=t*.238*(1+wide*.16-round*.22);
         const arch=upper?.025*(1-t*t):-.020*(1-t*t);
-        points.push(new THREE.Vector3(x,-.46+arch+smile*.065*t*t-(upper?0:jaw*.16),.653-.022*t*t));
+        points.push(new THREE.Vector3(x,-.46+arch+smile*.065*t*t-(upper?0:jaw*.16),.653-.022*t*t+round*.018*(1-t*t)));
       }
       return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points),64,upper?.013:.018,8,false);
     }
-    const base=shape(0,0), jaw=shape(1,0), smile=shape(0,1);
-    base.morphAttributes.position=[jaw.attributes.position.clone(),smile.attributes.position.clone()];
-    base.morphAttributes.position[0].name='jawOpen';base.morphAttributes.position[1].name='smile';
-    jaw.dispose();smile.dispose();return mesh(base,lipMaterial);
+    const base=shape(0,0,0,0), jaw=shape(1,0,0,0), smile=shape(0,1,0,0), wide=shape(0,0,1,0), round=shape(0,0,0,1);
+    base.morphAttributes.position=[jaw,smile,wide,round].map(value=>value.attributes.position.clone());
+    ['jawOpen','smile','mouthWide','mouthRound'].forEach((name,index)=>{base.morphAttributes.position[index].name=name;});
+    [jaw,smile,wide,round].forEach(value=>value.dispose());return mesh(base,lipMaterial);
   }
   lip(true);lip(false);
   const teeth=mesh(new THREE.BoxGeometry(.31,.032,.025),white);teeth.position.set(0,-.478,.655);teeth.visible=false;
   root.updateMatrixWorld(true);
   return {scene:root,applyFace(weights) {
     cavity.scale.y=.012+weights.jawOpen*.079;cavity.position.y=-.468-weights.jawOpen*.076;
-    cavity.scale.x=.235+weights.smile*.016;
+    cavity.scale.x=.235+weights.smile*.016+(weights.mouthWide||0)*.03-(weights.mouthRound||0)*.02;
     teeth.visible=weights.jawOpen>.22;
     for(const eye of eyes) eye.scale.y=1-weights.blink*.95;
   }};

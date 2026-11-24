@@ -21,9 +21,9 @@ export class FaceController {
     this.eyeRange = THREE.MathUtils.degToRad(manifest.gaze?.maxDegrees || 10);
     if (!this.bindings.jawOpen?.length) throw new Error('数字人缺少必需的 jawOpen 嘴部形变');
   }
-  apply({ mouth = 0, expression = 0, blink = 0, gaze = { x: 0, y: 0 } } = {}) {
+  apply({ mouth = 0, expression = 0, blink = 0, wide = 0, round = 0, gaze = { x: 0, y: 0 } } = {}) {
     const clamp = value => Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
-    const weights = { jawOpen: clamp(mouth), smile: clamp(expression) * (1 - clamp(mouth)), blink: clamp(blink), gazeLeft: clamp(-gaze.x), gazeRight: clamp(gaze.x), gazeUp: clamp(gaze.y), gazeDown: clamp(-gaze.y) };
+    const weights = { jawOpen: clamp(mouth), smile: clamp(expression) * (1 - clamp(mouth)), blink: clamp(blink), mouthWide: clamp(wide), mouthRound: clamp(round), gazeLeft: clamp(-gaze.x), gazeRight: clamp(gaze.x), gazeUp: clamp(gaze.y), gazeDown: clamp(-gaze.y) };
     for (const [parameter, bindings] of Object.entries(this.bindings)) {
       for (const { mesh, index } of bindings) mesh.morphTargetInfluences[index] = weights[parameter] || 0;
     }
