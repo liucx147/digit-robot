@@ -1,0 +1,13 @@
+{
+  "name": "岚",
+  "version": "lan-2d-v2",
+  "type": "layered-2d",
+  "file": "./lan.png",
+  "layerModule": "../lan-art.js",
+  "sha256": "2c5ceeeec9cd213c863ecb8c45bda41cb179fc7fa7da35ab3c6aa9a40e75b72f",
+  "source": "Three generated view drawings, registered with project-authored facial landmarks",
+  "viewSha256": {
+    "left": "b0f221c794bfa0f41ff99d1223a17a39b0ba68ffbf04f3b372bba5c31a2037fb",
+    "right": "03e5de48f3ec42c3c88c24de373ce9366588693c438c1c9f4cb6166479ca10d8"
+  }
+}

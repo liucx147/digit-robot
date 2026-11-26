@@ -5,21 +5,29 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>本地数字人 V3</title>
   <link rel="stylesheet" href="./style.css">
-  <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js"}}</script>
+  <link rel="stylesheet" href="./v3/avatar.css">
 </head>
 <body>
 <main>
   <h1>本地数字人 V3</h1>
   <div class="stage" id="avatar-stage" hidden>
     <canvas id="avatar" tabindex="0" aria-label="三维数字人头部"></canvas>
-    <nav class="avatar-view" aria-label="三维视角">
-      <button type="button" data-view="0">正面</button>
-      <button type="button" data-view="90">侧面</button>
-      <button type="button" data-view="reset">复位</button>
-    </nav>
-    <output id="view-label" aria-label="当前三维视角"></output>
+    <span id="avatar-name"></span>
+    <output id="avatar-state" aria-label="角色状态" hidden></output>
+    <div class="avatar-poses" id="avatar-2d-controls" role="group" aria-label="角色动作预览" hidden>
+      <label for="avatar-mood">预览表情</label>
+      <select id="avatar-mood">
+        <option value="calm">平静</option><option value="happy">开心</option><option value="sad">悲伤</option>
+        <option value="surprised">惊讶</option><option value="angry">生气</option><option value="puzzled">疑惑</option>
+      </select>
+      <button type="button" data-head-pose="-1">左转</button>
+      <button type="button" data-head-pose="0">正视</button>
+      <button type="button" data-head-pose="1">右转</button>
+      <button type="button" data-head-pose="nod">点头</button>
+      <button type="button" id="avatar-motion" aria-pressed="false" hidden>动作演示</button>
+    </div>
   </div>
-  <p id="avatar-status" role="status"></p>
+  <p id="avatar-status" role="status">正在加载本地角色…</p>
   <section class="controls" aria-label="实时语音会话">
     <details id="profiles" hidden>
       <summary>本地档案与记忆</summary>

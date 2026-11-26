@@ -2,6 +2,10 @@
 
 Verified 2026-11-13. These notices are specific to the bundled bytes; Three.js's license does not license the avatar or audio.
 
+## V3 avatar: Lan (`lan-2d-v2`)
+
+The V3 page loads three original generated portraits (`lan.png`, `lan-left.png`, `lan-right.png`) from the same local server. The project-authored WebGL mesh aligns the views and deforms the eyes and mouth. The manifest lists asset hashes.
+
 ## Avatar: VRM1_Constraint_Twist_Sample v1.0.1
 
 - Author: pixiv Inc.; copyright: (c) 2022 pixiv Inc.

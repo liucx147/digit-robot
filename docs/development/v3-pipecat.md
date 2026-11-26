@@ -1,12 +1,12 @@
 # V3 全本地运行与验收
 
-运行入口为 `scripts/run-v3.sh`，页面由 V3 FastAPI 在 `127.0.0.1:8093` 提供。每个会话连接 SmallWebRTC、Silero 和 Smart Turn、Qwen3-ASR、授权 Mem0、Qwen3.5、Qwen3-TTS 和 3D 头像处理器。首轮以关闭 Eager 的常规路径运行。
+运行入口为 `scripts/run-v3.sh`，页面由 V3 FastAPI 在 `127.0.0.1:8093` 提供。每个会话连接 SmallWebRTC、Silero 和 Smart Turn、Qwen3-ASR、授权 Mem0、Qwen3.5 和 Qwen3-TTS。V3 页面使用本地二维角色「岚」，将 `expression.ready` 的回复风格和强度映射为表情，从浏览器实际接收并播放的音频计算嘴部开合。进入页面即可预览表情、转头和点头。首轮以关闭 Eager 的常规路径运行。
 
 ## 准备部署包
 
 - Python 3.12。为 `asr`、`omni`、`runtime` 创建三个独立环境，分别安装 [ASR](../../requirements/v3-asr.txt)、[LLM 和 TTS](../../requirements/v3-omni.txt)、[Pipecat](../../requirements/v3-runtime.txt) 依赖。Omni 0.20.0 发布包默认使用 CUDA 13.0，核对驱动和 GPU 资源。
 - 将三套 Qwen 权重放入 `V3_MODELS` 下对应的模型目录。安装 [Mem0](../../requirements/v3-memory.txt) 到 runtime，并把 BGE 中文嵌入模型预置为 Sentence Transformers 格式。测试使用 `BAAI/bge-small-zh-v1.5` 提交 `7999e1d3359715c523056ef9478215996d62a620`。向量库是进程内持久化 Qdrant。
-- 在构建机运行 `cd web/v3 && npm ci && npm run build`。部署时随仓库 Web 目录交付 `web/dist/v3-sdk.js` 和本地 Three.js 资源，运行时不安装 Node 包。
+- 在构建机运行 `cd web/v3 && npm ci && npm run build`。部署时随仓库 Web 目录交付 `web/dist/v3-sdk.js` 和 `web/assets/avatar-lan-manifest.json` 对应的本地角色资源，运行时不安装 Node 包。
 
 ## 运行
 

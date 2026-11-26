@@ -1,4 +1,4 @@
-import { PipecatClient, SmallWebRTCTransport } from '../dist/v3-sdk.js';
+import { loadLayeredAvatar } from '../avatar-2d.js';
 import { mouthWeights, windowFeatures } from '../mouth-shape.js';
 
 const element = id => document.getElementById(id);
@@ -11,11 +11,12 @@ let gain;
 let analyser;
 let connected = false;
 let avatar;
-let avatarLoad;
+let avatarSpeaking = false;
 let epoch = 0;
 let lastSequence = 0;
 let activeTurn;
-let smile = 0;
+const responseMoods = { cheerful: 'happy', gentle: 'concerned', calm: 'calm', serious: 'serious' };
+let expression;
 let pendingAudio;
 let audioObserved = false;
 let observationFrame;
@@ -68,32 +69,38 @@ function bindTrack(track, peer) {
   acknowledgeAudio();
 }
 
-async function loadFace(config) {
-  if (avatarLoad) return avatarLoad;
-  avatarLoad = (async () => {
-    element('avatar-status').textContent = '正在加载本地头像…';
-    try {
-      const manifestURL = new URL(config.manifest_path, location.href);
-      if (manifestURL.origin !== location.origin) throw new Error('非本地资源');
-      const response = await fetch(manifestURL);
-      if (!response.ok) throw new Error('头像清单不可用');
-      const manifest = await response.json();
-      if (manifest.version !== config.asset_id ||
-          new URL(manifest.file, manifestURL).origin !== location.origin) {
-        throw new Error('头像清单不匹配');
-      }
-      const { loadAvatar } = await import('../avatar.js');
-      element('avatar-stage').hidden = false;
-      avatar = await loadAvatar(element('avatar'), manifest, manifestURL);
-      element('avatar-status').textContent = '本地头像已就绪。';
-    } catch {
-      element('avatar-stage').hidden = true;
-      element('avatar-status').textContent = '本地头像不可用，仍可使用语音和文字。';
-      avatarLoad = undefined;
-    }
-  })();
-  return avatarLoad;
+async function loadFace() {
+  try {
+    const manifestURL = new URL('../assets/avatar-lan-manifest.json', import.meta.url);
+    const manifest = await readJson(manifestURL);
+    if (manifest.type !== 'layered-2d' || [manifest.file, manifest.layerModule].some(
+      path => !path || new URL(path, manifestURL).origin !== location.origin
+    )) throw new Error('头像清单不匹配');
+    element('avatar-stage').hidden = false;
+    avatar = await loadLayeredAvatar(element('avatar'), manifest, manifestURL);
+    element('avatar-name').textContent = manifest.name;
+    element('avatar-status').textContent = '';
+  } catch {
+    element('avatar-stage').hidden = true;
+    element('avatar-status').textContent = '本地头像不可用，仍可使用语音和文字。';
+  }
 }
+
+function drawFace({ jaw = 0, round = 0, speaking = false, intent } = {}) {
+  if (!avatar) return;
+  avatar.face.apply({
+    mouth: jaw,
+    speechRound: jaw ? round / jaw : 0,
+    mood: intent ? (responseMoods[intent.style] ?? 'calm') : element('avatar-mood').value,
+    intensity: intent?.intensity ?? 1,
+    responsePose: Boolean(intent),
+  });
+  avatar.setActivity(speaking ? 'Speaking' : 'Idle');
+  avatar.render(speaking);
+}
+
+element('avatar-mood').addEventListener('change', () => { if (!activeTurn || (audioObserved && !avatarSpeaking)) drawFace(); });
+void loadFace();
 
 const samples = new Float32Array(512);
 function observeAudio() {
@@ -106,7 +113,7 @@ function observeAudio() {
     if (features.rms > 0.008) lastNonSilent = performance.now();
   }
   if (isolatingPreviousAudio) acknowledgeAudio();
-  const { jaw, wide, round } = mouthWeights(audible ? features : {});
+  const { jaw, round } = mouthWeights(audible ? features : {});
   if (audible && !audioObserved && jaw > 0.015) {
     audioObserved = true;
     const timestamp = audio.getOutputTimestamp?.();
@@ -116,8 +123,11 @@ function observeAudio() {
     });
   }
   if (avatar) {
-    avatar.face.apply({ mouth: jaw, wide, round, expression: jaw > 0 ? smile : 0 });
-    avatar.render();
+    const speaking = audible && audioObserved && performance.now() - lastNonSilent < 130;
+    if (speaking || avatarSpeaking) {
+      drawFace({ jaw, round, speaking, intent: speaking ? expression : undefined });
+    }
+    avatarSpeaking = speaking;
   }
   observationFrame = requestAnimationFrame(observeAudio);
 }
@@ -127,12 +137,10 @@ function suspendAudio() {
   if (gain) gain.gain.value = 0;
   activeTurn = undefined;
   pendingAudio = undefined;
-  smile = 0;
+  expression = undefined;
+  avatarSpeaking = false;
   audioObserved = false;
-  if (avatar) {
-    avatar.face.apply();
-    avatar.render();
-  }
+  drawFace();
 }
 
 function acknowledgeAudio() {
@@ -150,16 +158,14 @@ function serverMessage(message) {
   lastSequence = message.seq;
   epoch = message.session_epoch;
   switch (message.type) {
-    case 'session.ready':
-      void loadFace(message.payload.avatar);
-      break;
     case 'turn.cancelled':
       suspendAudio();
       break;
     case 'expression.ready':
       activeTurn = message.utterance_id;
       audioObserved = false;
-      smile = message.payload.weights.smile;
+      expression = message.payload;
+      drawFace({ intent: expression });
       element('reply').textContent = '';
       break;
     case 'audio.expect':
@@ -298,6 +304,7 @@ element('connect').addEventListener('click', async () => {
     if (health.status !== 'ready') {
       throw new Error('本地模型未就绪');
     }
+    const { PipecatClient, SmallWebRTCTransport } = await import('../dist/v3-sdk.js');
     const profileId = element('profile').value || null;
     const response = await fetch('/v3/sessions', writeJson('POST', { profile_id: profileId }));
     if (response.status === 409) throw new Error('另一个页面的语音会话仍在使用，请先断开。');

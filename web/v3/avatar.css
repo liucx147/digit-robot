@@ -1,0 +1,28 @@
+.stage[data-avatar-kind="layered-2d"]:not([hidden]) {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  background: radial-gradient(ellipse at 50% 46%, #1b4d59, #172d45 56%, #142233 85%);
+}
+.stage[data-avatar-kind="layered-2d"] canvas { min-height: 0; cursor: default; }
+.stage[data-avatar-kind="layered-2d"] #avatar-name { inset: 16px auto auto 16px; color: #ccede6; }
+#avatar-state { position: absolute; right: 16px; top: 16px; color: #ccede6; font-size: 12px; }
+.avatar-poses:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 12px 12px;
+  background: #111f2e;
+  border-top: 1px solid #365565;
+}
+.avatar-poses select, .avatar-poses button {
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 9px;
+  border: 1px solid #426774;
+  border-radius: 6px;
+  background: #203747;
+  color: #dff8f2;
+}
+.avatar-poses button[aria-pressed="true"] { background: #adebdc; color: #102d32; }
