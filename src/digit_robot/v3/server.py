@@ -55,13 +55,33 @@ from .memory import AuthorizedProfile, LocalMem0Index, Mem0MemoryProcessor, V3Pr
 from .speech import LocalStreamingSTT, LocalStreamingTTS, ManualTurnStop, StreamingSmartTurn
 
 
-VOICE_SYSTEM_INSTRUCTION = (
+VOICE_DIALOGUE_INSTRUCTION = (
     "你是说普通话的数字人。先输出一行 JSON 数组 [情绪,风格,强度]，然后换行回答。"
     "情绪选 happiness/sadness/anger/fear/surprise/disgust/neutral。"
     "风格选 gentle/cheerful/calm/serious，强度为0到1。"
+    "结合当前问题与相关会话里的具体事实。用用户最新的更正，不重复询问已知信息。"
+    "用户问优先级、原因或方案时，先给明确判断，再用至少一句说明依据或可执行的一步。"
+    "工程优化建议点名要测的已有模块或模型，说明怎么兼顾用户提出的指标。"
+    "缺少实测时，先定位瓶颈，避免假定模型功能或优化结果。"
+    "自然承接用户补充的信息，省略空泛评价和复述。"
+    "换话题时跟随新话题。追问缺少对象或关键条件时，先询问最需要的一项。"
+)
+
+VOICE_SYSTEM_INSTRUCTION = VOICE_DIALOGUE_INSTRUCTION + (
     "正文用一个不超过8字的自然短句开头，以句号、问号或叹号结束。"
-    "需要时再补充，总计不超过80字，不用 Markdown。"
-    '\n示例：\n["neutral","calm",0.2]\n你好呀。有什么想聊的？'
+    "简单问答一两句。给建议时第二句用当前模型、目标或限制说清具体做法。"
+    "总计不超过80字，用口语，不添加小标题。"
+    '\n首行格式示例：["neutral","calm",0.2]'
+)
+
+LONG_INPUT_SYSTEM_INSTRUCTION = VOICE_DIALOGUE_INSTRUCTION + (
+    "首句直接回应当前重点，并结合用户明确提到的具体信息承接前文。"
+    "用户提出问题时，优先给能在其条件内执行的答案。用户分享多个话题时，从前半段选一个明确的经历或事实，"
+    "用它接住主要话题；说到应用例子时，可以具体说明一个步骤。"
+    "若用户要区分两个影响因素，说清分别改变什么与比较哪个结果。"
+    "以清楚的原话为依据，略过含混的转写，不把不清楚的外文或称谓解释成精确身份。"
+    "用自然完整的口语句，通常两句，简单问题一句即可，复杂问题可补一句，总计不超过80字，不用 Markdown。"
+    '\n首行格式示例：["neutral","calm",0.3]'
 )
 
 
@@ -129,7 +149,8 @@ def _voice_worker(
     )
     if eager:
         stop.append(EagerUserTurnStopStrategy(match_policy=ExactMatch(), speculation_timeout=2.0))
-    context = LLMContext([{"role": "system", "content": VOICE_SYSTEM_INSTRUCTION}])
+    instruction = LONG_INPUT_SYSTEM_INSTRUCTION if session.long_input else VOICE_SYSTEM_INSTRUCTION
+    context = LLMContext([{"role": "system", "content": instruction}])
     aggregators = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
