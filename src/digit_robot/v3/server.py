@@ -48,10 +48,11 @@ from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
 
 from ..voice import VoiceError
+from .asr_segments import MAX_TURN_SECONDS
 from .bistream_tts import BistreamTTS
 from .components import AVATAR, AvatarProcessor, ExpressionProcessor
 from .memory import AuthorizedProfile, LocalMem0Index, Mem0MemoryProcessor, V3Profiles
-from .speech import LocalStreamingSTT, LocalStreamingTTS, StreamingSmartTurn
+from .speech import LocalStreamingSTT, LocalStreamingTTS, ManualTurnStop, StreamingSmartTurn
 
 
 VOICE_SYSTEM_INSTRUCTION = (
@@ -103,6 +104,7 @@ class VoiceSession:
     pipeline_ready: asyncio.Event = field(default_factory=asyncio.Event)
     profile: AuthorizedProfile | None = None
     memory: Mem0MemoryProcessor | None = None
+    long_input: bool = False
 
     async def close(self):
         if self.worker is not None:
@@ -119,11 +121,13 @@ def _voice_worker(
         webrtc_connection=connection,
         params=TransportParams(audio_in_enabled=True, audio_out_enabled=True, audio_out_10ms_chunks=2),
     )
-    stt = LocalStreamingSTT(settings.asr_url, eager_turns=settings.eager_turns)
-    stop: list[BaseUserTurnStopStrategy] = [
-        TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StreamingSmartTurn(stt)),
-    ]
-    if settings.eager_turns:
+    eager = settings.eager_turns and not session.long_input
+    stt = LocalStreamingSTT(settings.asr_url, eager_turns=eager, manual_end=session.long_input)
+    stop: list[BaseUserTurnStopStrategy] = (
+        [ManualTurnStop()] if session.long_input
+        else [TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StreamingSmartTurn(stt))]
+    )
+    if eager:
         stop.append(EagerUserTurnStopStrategy(match_policy=ExactMatch(), speculation_timeout=2.0))
     context = LLMContext([{"role": "system", "content": VOICE_SYSTEM_INSTRUCTION}])
     aggregators = LLMContextAggregatorPair(
@@ -131,7 +135,7 @@ def _voice_worker(
         user_params=LLMUserAggregatorParams(
             vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.096, stop_secs=0.096)),
             user_turn_strategies=UserTurnStrategies(stop=stop),
-            user_turn_stop_timeout=4.0,
+            user_turn_stop_timeout=MAX_TURN_SECONDS + 15 if session.long_input else 4.0,
         ),
     )
     llm = OpenAILLMService(
@@ -171,7 +175,7 @@ def _voice_worker(
         ),
         processor_unusable_policy=ProcessorUnusablePolicy.CANCEL,
         rtvi_observer_params=RTVIObserverParams(bot_llm_enabled=False, llm_raw_text_enabled=False),
-        idle_timeout_secs=120,
+        idle_timeout_secs=MAX_TURN_SECONDS + 15 if session.long_input else 120,
         conversation_id=session.session_id,
     )
 
@@ -191,6 +195,8 @@ def _voice_worker(
     async def client_message(rtvi, message):
         if message.type == "stop":
             await rtvi.interrupt_bot()
+        elif message.type == "asr.finish" and session.long_input:
+            await avatar.announce("asr.input_finished", {"ok": await stt.finish_manual()})
         elif message.type == "audio.ready" and isinstance(message.data, dict):
             avatar.ready(message.data)
         elif message.type == "audio.started" and isinstance(message.data, dict):
@@ -215,6 +221,7 @@ def _voice_worker(
 
 class OpenSession(BaseModel):
     profile_id: str | None = None
+    long_input: bool = False
 
 
 def create_app(settings: V3Settings, *, web_dir: Path | None = None) -> FastAPI:
@@ -350,6 +357,7 @@ def create_app(settings: V3Settings, *, web_dir: Path | None = None) -> FastAPI:
 
     @app.post("/v3/sessions", status_code=201)
     async def open_session(data: OpenSession | None = None):
+        long_input = data.long_input if data else False
         async with session_lease:
             if sessions:
                 previous = next(iter(sessions.values()))
@@ -365,8 +373,11 @@ def create_app(settings: V3Settings, *, web_dir: Path | None = None) -> FastAPI:
                     if index is not None:
                         index.authorize(snapshot)
                 sid = uuid4().hex
-                sessions[sid] = VoiceSession(sid, profile=snapshot)
-        return {"session_id": sid, "session_epoch": 0, "webrtc_url": f"/v3/sessions/{sid}/offer"}
+                sessions[sid] = VoiceSession(sid, profile=snapshot, long_input=long_input)
+        return {
+            "session_id": sid, "session_epoch": 0, "webrtc_url": f"/v3/sessions/{sid}/offer",
+            "long_input": long_input,
+        }
 
     def get_session(sid):
         if sid not in sessions:

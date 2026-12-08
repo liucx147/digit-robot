@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import json
 from contextlib import aclosing
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -199,6 +200,59 @@ def test_smart_turn_treats_borderline_pause_as_incomplete(monkeypatch):
     assert turn._predict_endpoint(audio)["prediction"] == 1
 
 
+def test_smart_turn_waits_through_natural_pauses_in_long_speech():
+    from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
+    from digit_robot.v3.speech import StreamingSmartTurn
+
+    class STT:
+        finals = 0
+
+        async def predict_end(self):
+            pass
+
+        async def finalize(self):
+            self.finals += 1
+
+    async def exercise():
+        stt = STT()
+        turn = StreamingSmartTurn(stt)
+        turn.set_sample_rate(16000)
+        turn._predict_endpoint = lambda _: {"probability": 0.98, "prediction": 1}
+        pcm = bytes(640)  # 20 ms of valid PCM frames with scripted VAD decisions.
+        try:
+            for _ in range(500):
+                assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
+            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
+            for _ in range(36):
+                assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
+            assert stt.finals == 0
+            for _ in range(49):
+                assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
+            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
+            for _ in range(49):
+                assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
+            assert turn.append_audio(pcm, False) is EndOfTurnState.COMPLETE
+            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.COMPLETE
+            assert stt.finals == 1
+        finally:
+            await turn.cleanup()
+
+    asyncio.run(exercise())
+
+
+def test_final_transcript_keeps_decoder_output_and_rejects_late_partial():
+    from digit_robot.v3.speech import StreamingSpeechTurn
+
+    turn = StreamingSpeechTurn()
+    stream = turn.start_speech()
+    sequence = turn.request_final()
+    event = {"raw_segments": ["他说机器人", "机器人在运行。"], "audio_samples": 16_000}
+    frame = turn.transcript("final", stream, sequence, "他说机器人在运行。", result=event)
+    assert frame.finalized
+    assert frame.result == event
+    assert turn.transcript("partial", stream, None, "旧内容") is None
+
+
 def test_eager_candidate_is_used_once_and_invalidated_on_resume():
     from pipecat.frames.frames import EagerTranscriptionFrame
     from digit_robot.v3.speech import StreamingSpeechTurn
@@ -291,6 +345,43 @@ def test_v3_allocates_one_loopback_session_and_releases_it():
         assert client.post("/v3/sessions", json={}).status_code == 409
         assert client.delete(f'/v3/sessions/{session["session_id"]}').status_code == 204
         assert client.post("/v3/sessions", json={}).status_code == 201
+
+
+def test_v3_can_request_a_manual_long_input_session():
+    from fastapi.testclient import TestClient
+    from digit_robot.v3.server import V3Settings, create_app
+
+    with TestClient(create_app(V3Settings())) as client:
+        response = client.post("/v3/sessions", json={"long_input": True})
+        assert response.status_code == 201
+        assert response.json()["long_input"] is True
+
+
+def test_manual_long_input_only_stops_for_the_submitted_final(monkeypatch):
+    from pipecat.frames.frames import (
+        InterimTranscriptionFrame,
+        ProposedUserStoppedSpeakingFrame,
+        TranscriptionFrame,
+        VADUserStoppedSpeakingFrame,
+    )
+
+    from digit_robot.v3.speech import ManualTurnStop
+
+    async def exercise():
+        strategy = ManualTurnStop()
+        report = AsyncMock()
+        monkeypatch.setattr(strategy, "report_user_turn_stopped", report)
+        await strategy.process_frame(InterimTranscriptionFrame("前半句", "", ""))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame("尚未结束", "", "", finalized=False))
+        report.assert_not_awaited()
+        await strategy.process_frame(TranscriptionFrame("完整长句", "", "", finalized=True))
+        report.assert_awaited_once()
+        report.reset_mock()
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+        report.assert_awaited_once()
+
+    asyncio.run(exercise())
 
 
 def test_v3_delete_releases_the_lease_while_cleanup_is_blocked(monkeypatch):

@@ -11,8 +11,13 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from .asr_segments import BYTES_PER_SECOND, MAX_TURN_SECONDS, SAMPLE_RATE, SegmentedASR
 
-def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> FastAPI:
+
+def create_app(
+    model_path: Path, *, chunk_seconds: float, gpu_memory: float,
+    language: str | None = "Chinese", context: str = "",
+) -> FastAPI:
     if not model_path.joinpath("config.json").is_file():
         raise ValueError("A complete local Qwen3-ASR model directory is required")
     if not 0.08 <= chunk_seconds <= 2:
@@ -30,8 +35,8 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
             model=str(model_path.resolve()), gpu_memory_utilization=gpu_memory,
             max_model_len=2048, max_num_seqs=1, max_new_tokens=128,
         )
-        warm = model.init_streaming_state(language="Chinese", chunk_size_sec=chunk_seconds)
-        model.streaming_transcribe(np.zeros(int(16_000 * chunk_seconds) + 1, np.float32), warm)
+        warm = model.init_streaming_state(language=language, context=context, chunk_size_sec=chunk_seconds)
+        model.streaming_transcribe(np.zeros(int(SAMPLE_RATE * chunk_seconds) + 1, np.float32), warm)
         app.state.model = model
         yield
 
@@ -39,7 +44,7 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
 
     @app.get("/health")
     def health():
-        return {"status": "ready", "sample_rate": 16_000, "chunk_seconds": chunk_seconds}
+        return {"status": "ready", "sample_rate": SAMPLE_RATE, "chunk_seconds": chunk_seconds}
 
     @app.websocket("/stream")
     async def stream(socket: WebSocket):
@@ -60,17 +65,16 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
                         return
                     pcm = event.get("bytes")
                     if pcm is not None:
-                        if state is None or len(pcm) % 2 or len(pcm) > 32_000:
+                        if state is None or len(pcm) % 2 or len(pcm) > BYTES_PER_SECOND:
                             await socket.close(code=1003)
                             return
                         bytes_received += len(pcm)
-                        if bytes_received > 60 * 32_000:
+                        if bytes_received > MAX_TURN_SECONDS * BYTES_PER_SECOND:
                             await socket.close(code=1009)
                             return
-                        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-                        await asyncio.to_thread(model.streaming_transcribe, samples, state)
-                        if state.text and state.text != last_partial:
-                            last_partial = state.text
+                        partial = await asyncio.to_thread(state.feed, pcm)
+                        if partial and partial != last_partial:
+                            last_partial = partial
                             await socket.send_json(
                                 {"type": "partial", "stream": stream_id, "text": last_partial}
                             )
@@ -81,18 +85,19 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
                         kind = command["type"]
                         if kind == "start":
                             stream_id = int(command["stream"])
-                            state = model.init_streaming_state(
-                                language="Chinese", chunk_size_sec=chunk_seconds,
+                            state = SegmentedASR(
+                                model, language=language, context=context, chunk_seconds=chunk_seconds,
                             )
                             bytes_received = 0
                             last_partial = ""
                         elif kind == "reset":
                             state = None
                         elif kind == "final" and state is not None:
-                            await asyncio.to_thread(model.finish_streaming_transcribe, state)
+                            text, raw_segments = await asyncio.to_thread(state.finalize)
                             await socket.send_json({
                                 "type": "final", "stream": stream_id,
-                                "sequence": int(command["sequence"]), "text": state.text,
+                                "sequence": int(command["sequence"]), "text": text,
+                                "raw_segments": raw_segments, "audio_samples": bytes_received // 2,
                             })
                         else:
                             raise ValueError("Unknown or out-of-order STT command")
@@ -111,9 +116,17 @@ def main():
     parser.add_argument("--port", type=int, default=8092)
     parser.add_argument("--chunk-seconds", type=float, default=0.24)
     parser.add_argument("--gpu-memory", type=float, default=0.16)
+    parser.add_argument("--language", choices=["Chinese", "auto"], default="Chinese")
+    parser.add_argument("--context-file", type=Path, help="Optional local UTF-8 ASR context or domain terms")
     args = parser.parse_args()
+    context = args.context_file.read_text(encoding="utf-8-sig").strip() if args.context_file else ""
+    if len(context) > 512:
+        parser.error("ASR context must be at most 512 characters")
     uvicorn.run(
-        create_app(args.model, chunk_seconds=args.chunk_seconds, gpu_memory=args.gpu_memory),
+        create_app(
+            args.model, chunk_seconds=args.chunk_seconds, gpu_memory=args.gpu_memory,
+            language=None if args.language == "auto" else args.language, context=context,
+        ),
         host="127.0.0.1", port=args.port, ws_max_size=65_536,
     )
 

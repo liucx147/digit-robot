@@ -7,7 +7,6 @@ import socket
 import struct
 import threading
 import time
-import wave
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -45,8 +44,10 @@ def listening(app):
             thread.join(timeout=8)
 
 
-@pytest.mark.parametrize("input_mode,avatar_available", [("text", True), ("microphone", True), ("text", False)])
-def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path):
+@pytest.mark.parametrize("input_mode,avatar_available", [
+    ("text", True), ("microphone", True), ("long", True), ("text", False),
+])
+def test_browser_generates_web_rtc_audio(input_mode, avatar_available):
     import asyncio
     import json
 
@@ -57,6 +58,8 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path)
     from digit_robot.v3.server import V3Settings, create_app
 
     models = FastAPI()
+    final_seen = threading.Event()
+    pcm_count = 0
 
     @models.get("/health")
     @models.get("/v1/models")
@@ -65,6 +68,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path)
 
     @models.websocket("/stream")
     async def asr(socket: WebSocket):
+        nonlocal pcm_count
         await socket.accept()
         stream_id = None
         partial_sent = False
@@ -73,6 +77,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path)
             if event["type"] == "websocket.disconnect":
                 return
             if event.get("bytes") is not None:
+                pcm_count += len(event["bytes"])
                 if not partial_sent and stream_id is not None:
                     await socket.send_json({"type": "partial", "stream": stream_id, "text": "你"})
                     partial_sent = True
@@ -82,6 +87,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path)
                 stream_id = command["stream"]
                 partial_sent = False
             elif command["type"] == "final":
+                final_seen.set()
                 await socket.send_json({
                     "type": "final", "stream": stream_id,
                     "sequence": command["sequence"], "text": "你好。",
@@ -115,29 +121,43 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path)
             asr_url=f"ws://127.0.0.1:{model_port}/stream", llm_url=base + "/v1", tts_url=base,
         )
         with listening(create_app(settings, web_dir=WEB)) as port, sync_playwright() as p:
-            options = {}
-            if input_mode == "microphone":
-                fixture = tmp_path / "microphone.wav"
-                with wave.open(str(WEB / "assets" / "nihao-cc0.wav"), "rb") as source:
-                    with wave.open(str(fixture), "wb") as target:
-                        target.setparams(source.getparams())
-                        second = bytes(source.getframerate() * source.getsampwidth() * source.getnchannels())
-                        target.writeframes(second + source.readframes(source.getnframes()) + second * 4)
-                options["args"] = [
-                    "--use-fake-device-for-media-stream",
-                    f"--use-file-for-fake-audio-capture={fixture}",
-                ]
+            options = {"args": [
+                "--use-fake-device-for-media-stream",
+                "--autoplay-policy=no-user-gesture-required",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
+            ]}
             if executable := os.getenv("V3_CHROME"):
                 options["executable_path"] = executable
-            args = options.setdefault("args", [])
-            if "--use-fake-device-for-media-stream" not in args:
-                args.append("--use-fake-device-for-media-stream")
-            args.extend(["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
             browser = p.chromium.launch(headless=True, **options)
             try:
-                page = browser.new_page(permissions=["microphone"] if input_mode == "microphone" else [])
+                page = browser.new_page(permissions=["microphone"] if input_mode in ("microphone", "long") else [])
                 if not avatar_available:
-                    page.route("**/assets/avatar-manifest.json", lambda route: route.abort())
+                    page.route("**/assets/avatar-lan-manifest.json", lambda route: route.abort())
+                if input_mode in ("microphone", "long"):
+                    # Deliver real speech over the browser's RTP audio track. Starting it
+                    # on demand avoids fake-device file playback racing mic enable.
+                    page.add_init_script("""
+                      const originalMic = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                      navigator.mediaDevices.getUserMedia = async constraints => {
+                        if (!constraints.audio || constraints.video) return originalMic(constraints);
+                        const context = new AudioContext();
+                        const destination = context.createMediaStreamDestination();
+                        window.playTestSpeech = async repeats => {
+                          const audio = await fetch('/assets/nihao-cc0.wav');
+                          const buffer = await context.decodeAudioData(await audio.arrayBuffer());
+                          await context.resume();
+                          const start = context.currentTime + 0.25;
+                          for (let index = 0; index < repeats; index++) {
+                            const source = context.createBufferSource();
+                            source.buffer = buffer;
+                            source.connect(destination);
+                            source.start(start + index * (buffer.duration + 2));
+                          }
+                        };
+                        return destination.stream;
+                      };
+                    """)
                 page.add_init_script("""
                   window.receivedSpeech = false;
                   const Peer = RTCPeerConnection;
@@ -162,13 +182,30 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, tmp_path)
                   };
                 """)
                 page.goto(f"http://127.0.0.1:{port}/")
+                if input_mode == "long":
+                    page.get_by_role("checkbox", name="长句录入", exact=False).check()
                 page.get_by_role("button", name="连接", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("已连接", timeout=18000)
-                avatar_status = "本地头像已就绪" if avatar_available else "本地头像不可用"
-                expect(page.locator("#avatar-status")).to_contain_text(avatar_status, timeout=8000)
+                if avatar_available:
+                    expect(page.get_by_label("二维数字人半身立绘")).to_be_visible(timeout=8000)
+                else:
+                    expect(page.locator("#avatar-status")).to_contain_text("本地头像不可用", timeout=8000)
                 if input_mode == "microphone":
                     page.get_by_role("button", name="打开麦克风", exact=True).click()
+                    expect(page.get_by_role("button", name="关闭麦克风", exact=True)).to_be_visible()
+                    page.evaluate("window.playTestSpeech(1)")
                     expect(page.locator("#transcript")).to_contain_text("你好。", timeout=15000)
+                elif input_mode == "long":
+                    page.get_by_role("button", name="开始长句", exact=True).click()
+                    expect(page.get_by_role("button", name="结束长句", exact=True)).to_be_visible()
+                    page.evaluate("window.playTestSpeech(2)")
+                    expect(page.locator("#transcript")).to_contain_text("你", timeout=12000)
+                    page.wait_for_timeout(3500)  # Includes two seconds of silence and the next phrase.
+                    assert not final_seen.is_set()
+                    assert pcm_count >= 3 * 32_000
+                    page.get_by_role("button", name="结束长句", exact=True).click()
+                    expect(page.locator("#transcript")).to_contain_text("你好。", timeout=15000)
+                    expect(page.get_by_role("button", name="开始长句", exact=True)).to_be_enabled()
                 else:
                     page.get_by_label("发送文字").fill("请打个招呼")
                     page.get_by_role("button", name="发送", exact=True).click()

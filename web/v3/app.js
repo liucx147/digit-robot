@@ -30,6 +30,7 @@ function setConnected(value) {
   connected = value;
   element('connect').disabled = value;
   element('profile').disabled = value;
+  element('long-input').disabled = value;
   for (const id of ['microphone', 'stop', 'disconnect', 'send']) {
     element(id).disabled = !value;
   }
@@ -37,7 +38,9 @@ function setConnected(value) {
 
 function setMic(value) {
   micEnabled = value;
-  element('microphone').textContent = value ? '关闭麦克风' : '打开麦克风';
+  element('microphone').textContent = session?.long_input
+    ? (value ? '结束长句' : '开始长句')
+    : (value ? '关闭麦克风' : '打开麦克风');
   element('microphone').setAttribute('aria-pressed', String(value));
 }
 
@@ -158,6 +161,10 @@ function serverMessage(message) {
   lastSequence = message.seq;
   epoch = message.session_epoch;
   switch (message.type) {
+    case 'asr.input_finished':
+      element('microphone').disabled = !connected;
+      element('status').textContent = message.payload.ok ? '长句录入已结束。' : '长句转写超时，可以重新录入。';
+      break;
     case 'turn.cancelled':
       suspendAudio();
       break;
@@ -289,6 +296,7 @@ void refreshProfiles().catch(() => {});
 
 element('connect').addEventListener('click', async () => {
   element('connect').disabled = true;
+  element('long-input').disabled = true;
   element('status').textContent = '正在连接本地模型服务…';
   try {
     if (!audio) {
@@ -306,10 +314,12 @@ element('connect').addEventListener('click', async () => {
     }
     const { PipecatClient, SmallWebRTCTransport } = await import('../dist/v3-sdk.js');
     const profileId = element('profile').value || null;
-    const response = await fetch('/v3/sessions', writeJson('POST', { profile_id: profileId }));
+    const longInput = element('long-input').checked;
+    const response = await fetch('/v3/sessions', writeJson('POST', { profile_id: profileId, long_input: longInput }));
     if (response.status === 409) throw new Error('另一个页面的语音会话仍在使用，请先断开。');
     if (!response.ok) throw new Error('无法建立会话');
     session = await response.json();
+    if (longInput && !session.long_input) throw new Error('当前语音服务尚未启用长句录入。');
     const current = new PipecatClient({
       transport: new SmallWebRTCTransport({ iceServers: [] }),
       enableMic: false,
@@ -346,6 +356,7 @@ element('connect').addEventListener('click', async () => {
       webrtcUrl: new URL(session.webrtc_url, location.href).href,
     }), 25_000);
     setConnected(true);
+    setMic(false);
     observationFrame = requestAnimationFrame(observeAudio);
     element('status').textContent = '已连接。可打开麦克风或发送文字。';
   } catch (error) {
@@ -355,13 +366,26 @@ element('connect').addEventListener('click', async () => {
 });
 
 element('microphone').addEventListener('click', async () => {
+  const current = client;
+  const button = element('microphone');
+  button.disabled = true;
   try {
     const enabled = !micEnabled;
-    await client.enableMic(enabled);
+    await current.enableMic(enabled);
+    if (client !== current) return;
     setMic(enabled);
+    if (enabled && session.long_input) {
+      element('transcript').textContent = '';
+      element('status').textContent = '正在录入长句，说完后点击结束长句。';
+    } else if (session.long_input) {
+      current.sendClientMessage('asr.finish');
+      element('status').textContent = '正在完成长句转写…';
+      return; // The service re-enables recording after releasing the current input.
+    }
   } catch {
-    element('status').textContent = '无法开启麦克风。';
+    if (client === current) element('status').textContent = '麦克风操作失败，可重试。';
   }
+  if (client === current) button.disabled = !connected;
 });
 
 element('text-form').addEventListener('submit', async event => {

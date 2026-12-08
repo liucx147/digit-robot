@@ -28,6 +28,7 @@ from pipecat.services.settings import STTSettings, TTSSettings
 from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService, TextAggregationMode
 from pipecat.transcriptions.language import Language
+from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
@@ -81,6 +82,7 @@ class StreamingSpeechTurn:
 
     def transcript(
         self, kind: str, stream: int, sequence: int | None, text: str, user_id: str = "",
+        *, result: dict[str, Any] | None = None,
     ) -> InterimTranscriptionFrame | TranscriptionFrame | None:
         if not self.active or stream != self.stream:
             return None
@@ -92,7 +94,7 @@ class StreamingSpeechTurn:
             self.reset()
             if text:
                 return TranscriptionFrame(
-                    text, user_id, timestamp, language=Language.ZH, finalized=True,
+                    text, user_id, timestamp, language=Language.ZH, result=result, finalized=True,
                 )
         return None
 
@@ -100,7 +102,7 @@ class StreamingSpeechTurn:
 class LocalStreamingSTT(STTService):
     """Send continuous PCM to a resident Qwen3-ASR process off the frame loop."""
 
-    def __init__(self, url: str, *, eager_turns: bool = False):
+    def __init__(self, url: str, *, eager_turns: bool = False, manual_end: bool = False):
         super().__init__(
             sample_rate=16_000, audio_passthrough=True,
             settings=STTSettings(model="Qwen3-ASR-0.6B", language=Language.ZH),
@@ -108,6 +110,8 @@ class LocalStreamingSTT(STTService):
         )
         self._url = url
         self._eager_turns = eager_turns
+        self._manual_end = manual_end
+        self._manual_final = asyncio.Event()
         self._connection: ClientConnection | None = None
         self._failed = False
         self._sender: asyncio.Task | None = None
@@ -165,10 +169,24 @@ class LocalStreamingSTT(STTService):
         if self._eager_turns and (frame := self._turn.predict()) is not None:
             await self.push_frame(frame)
 
-    async def finalize(self):
+    async def finalize(self) -> bool:
         sequence = self._turn.request_final()
         if sequence is not None:
             await self._enqueue(json.dumps({"type": "final", "sequence": sequence}))
+            return True
+        return False
+
+    async def finish_manual(self) -> bool:
+        # The mic and its stop message travel over different WebRTC channels.
+        await asyncio.sleep(0.20)
+        self._manual_final.clear()
+        if await self.finalize():
+            try:
+                await asyncio.wait_for(self._manual_final.wait(), timeout=12)
+            except TimeoutError:
+                await self.reset()
+                return False
+        return True
 
     async def reset(self):
         self._turn.reset()
@@ -186,25 +204,53 @@ class LocalStreamingSTT(STTService):
         try:
             async for raw in connection:
                 message = json.loads(raw)
+                was_active = self._turn.active
                 frame = self._turn.transcript(
                     message["type"], message["stream"], message.get("sequence"),
                     message["text"], self._user_id,
+                    result=message if message["type"] == "final" else None,
                 )
                 if frame is not None:
                     await self.push_frame(frame)
                     if self._eager_turns and isinstance(frame, TranscriptionFrame):
                         await self.push_frame(ProposedUserStoppedSpeakingFrame())
+                if self._manual_end and was_active and not self._turn.active:
+                    if frame is None:
+                        await self.push_frame(ProposedUserStoppedSpeakingFrame())
+                    self._manual_final.set()
         except (KeyError, ValueError, OSError, WebSocketException) as exc:
             await self.push_error("Local streaming STT failed", fatal=True, exception=exc)
+
+
+class ManualTurnStop(BaseUserTurnStopStrategy):
+    """Commit the submitted ASR result, including an empty recording."""
+
+    @property
+    def resolves_proposed_turn_stop_frames(self) -> bool:
+        return True
+
+    async def process_frame(self, frame: Frame):
+        if isinstance(frame, ProposedUserStoppedSpeakingFrame) or (
+            isinstance(frame, TranscriptionFrame) and frame.finalized
+        ):
+            await self.report_user_turn_stopped()
 
 
 class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
     """Ask for a final STT result after the local turn analyzer confirms an end."""
 
     def __init__(self, stt: LocalStreamingSTT):
-        super().__init__(params=SmartTurnParams(stop_secs=0.80))
+        super().__init__(params=SmartTurnParams(stop_secs=1.45))
         self._stt = stt
+        self._voiced_samples = 0
+        self._quiet_samples = 0
+        self._semantic_end = False
         self._silence_end = False
+
+    def clear(self):
+        super().clear()
+        self._voiced_samples = self._quiet_samples = 0
+        self._semantic_end = self._silence_end = False
 
     def _predict_endpoint(self, audio_array: np.ndarray) -> dict[str, Any]:
         result = super()._predict_endpoint(audio_array)
@@ -213,20 +259,49 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
         return result
 
     def append_audio(self, buffer: bytes, is_speech: bool) -> EndOfTurnState:
+        samples = len(buffer) // 2
+        if is_speech:
+            self._voiced_samples += samples
+            self._quiet_samples = 0
+            self._semantic_end = False
+        elif self.speech_triggered:
+            self._quiet_samples += samples
+        self._stop_ms = 1450 if self._long_speech else 800
         result = super().append_audio(buffer, is_speech)
-        self._silence_end = result == EndOfTurnState.COMPLETE
-        return result
+        self._silence_end = result == EndOfTurnState.COMPLETE or self._confirmed_pause
+        return EndOfTurnState.COMPLETE if self._silence_end else result
+
+    @property
+    def _long_speech(self) -> bool:
+        return self._voiced_samples >= 8 * self.sample_rate
+
+    @property
+    def _confirmed_pause(self) -> bool:
+        return self._semantic_end and self._quiet_samples >= self.sample_rate
 
     async def analyze_end_of_turn(self):
         if self._silence_end:
-            self._silence_end = False
+            self.clear()
             await self._stt.finalize()
             return EndOfTurnState.COMPLETE, None
         await self._stt.predict_end()
-        state, metrics = await super().analyze_end_of_turn()
-        if state == EndOfTurnState.COMPLETE:
+        if not self._long_speech:
+            state, metrics = await super().analyze_end_of_turn()
+            if state == EndOfTurnState.COMPLETE:
+                self.clear()
+                await self._stt.finalize()
+            return state, metrics
+        # The base analyzer clears the buffered speech immediately on a positive
+        # prediction. For longer speech, wait for a sustained pause.
+        state, metrics = await asyncio.get_running_loop().run_in_executor(
+            self._model_executor, self._process_speech_segment, self._audio_buffer,
+        )
+        self._semantic_end = state == EndOfTurnState.COMPLETE
+        if self._confirmed_pause:
+            self.clear()
             await self._stt.finalize()
-        return state, metrics
+            return EndOfTurnState.COMPLETE, metrics
+        return EndOfTurnState.INCOMPLETE, metrics
 
 
 class LocalStreamingTTS(TTSService):

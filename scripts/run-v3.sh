@@ -11,9 +11,10 @@ envs=${V3_ENVS:?Set V3_ENVS to the directory containing runtime, asr and omni en
 models=${V3_MODELS:?Set V3_MODELS to the directory containing the three Qwen models}
 case "${1:-}" in
     asr)
+        shift
         exec "$envs/asr/bin/python" -m digit_robot.v3.asr_server \
             --model "$models/Qwen3-ASR-0.6B" --chunk-seconds "${V3_ASR_CHUNK_SECONDS:-0.24}" \
-            --gpu-memory "${V3_ASR_GPU_MEMORY:-0.16}"
+            --gpu-memory "${V3_ASR_GPU_MEMORY:-0.16}" "$@"
         ;;
     llm)
         exec "$envs/omni/bin/vllm" serve "$models/Qwen3.5-4B" \
