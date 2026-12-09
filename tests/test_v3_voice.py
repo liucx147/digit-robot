@@ -232,13 +232,13 @@ def test_smart_turn_waits_through_natural_pauses_in_long_speech():
             for _ in range(500):
                 assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
             assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
-            for _ in range(65):
+            for _ in range(110):
                 assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
             assert stt.finals == 1
             for _ in range(49):
                 assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
             assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
-            for _ in range(87):
+            for _ in range(124):
                 assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
             assert turn.append_audio(pcm, False) is EndOfTurnState.COMPLETE
             assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.COMPLETE
@@ -315,6 +315,51 @@ def test_final_transcript_keeps_decoder_output_and_rejects_late_partial():
     assert turn.transcript("partial", stream, None, "旧内容") is None
 
 
+def test_stt_rolls_over_before_wire_limit_and_submits_one_complete_turn():
+    from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
+
+    from digit_robot.v3.asr_segments import BYTES_PER_SECOND, SAMPLE_RATE
+    from digit_robot.v3.speech import LocalStreamingSTT
+
+    async def exercise():
+        class Capture(LocalStreamingSTT):
+            def __init__(self):
+                super().__init__("ws://127.0.0.1:8092/stream")
+                self.outgoing = []
+
+            async def _enqueue(self, item):
+                self.outgoing.append(item if isinstance(item, bytes) else json.loads(item))
+
+        stt = Capture()
+        stream = stt._turn.start_speech()
+        voiced = [second.to_bytes(2, "little") * SAMPLE_RATE for second in range(1, 61)]
+        for audio in voiced:
+            async for _ in stt.run_stt(audio):
+                pass
+        assert await stt.finalize()
+        seam, start, *rest = stt.outgoing[58:]
+        assert stt.outgoing[:58] == voiced[:58]
+        assert seam["type"] == "final"
+        assert start == {"type": "start", "stream": stream}
+        assert rest[:-1] == voiced[57:]
+        assert sum(map(len, rest[:-1])) == 3 * BYTES_PER_SECOND
+
+        early = {"raw_segments": ["项目背景。", "人工智能"], "audio_samples": 58 * SAMPLE_RATE}
+        intermediate = stt._turn.transcript("final", stream, seam["sequence"], "项目背景。人工智能", result=early)
+        assert isinstance(intermediate, InterimTranscriptionFrame)
+        partial = stt._turn.transcript("partial", stream, None, "人工智能数字人")
+        assert partial.text == "项目背景。人工智能数字人"
+        last = {"raw_segments": ["人工智能数字人。"], "audio_samples": 3 * SAMPLE_RATE}
+        final = stt._turn.transcript("final", stream, rest[-1]["sequence"], "人工智能数字人。", result=last)
+        assert isinstance(final, TranscriptionFrame) and final.finalized
+        assert final.text == "项目背景。人工智能数字人。"
+        assert final.result["raw_segments"] == [*early["raw_segments"], *last["raw_segments"]]
+        assert final.result["audio_samples"] == 60 * SAMPLE_RATE
+        assert stt._turn.transcript("partial", stream, None, "旧段") is None
+
+    asyncio.run(exercise())
+
+
 def test_eager_candidate_is_used_once_and_invalidated_on_resume():
     from pipecat.frames.frames import EagerTranscriptionFrame
     from digit_robot.v3.speech import StreamingSpeechTurn
@@ -389,6 +434,52 @@ def test_expression_prefix_keeps_reply_before_the_stream_ends(first, rest):
         intent, reply = processor.frames[1:]
         assert isinstance(intent, AvatarIntentFrame) and intent.style == "calm"
         assert isinstance(reply, LLMTextFrame) and reply.text == "你好。"
+
+    asyncio.run(exercise())
+
+
+def test_one_voice_is_kept_for_whole_replies_and_a_cancelled_reply_stays_silent():
+    from pipecat.frames.frames import (
+        AggregatedTextFrame, InterruptionFrame, LLMFullResponseEndFrame,
+        LLMFullResponseStartFrame, LLMTextFrame,
+    )
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from digit_robot.v3.components import AvatarIntentFrame, ExpressionProcessor
+
+    async def exercise():
+        class Capture(ExpressionProcessor):
+            def __init__(self):
+                super().__init__(whole_reply=True)
+                self.frames = []
+
+            async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+                self.frames.append(frame)
+
+        reply = Capture()
+        direction = FrameDirection.DOWNSTREAM
+        await reply.process_frame(LLMFullResponseStartFrame(), direction)
+        await reply.process_frame(LLMTextFrame('["anger","serious",1]这句已停止。'), direction)
+        await reply.process_frame(InterruptionFrame(), direction)
+        await reply.process_frame(LLMFullResponseEndFrame(), direction)
+        assert not any(isinstance(frame, AggregatedTextFrame) for frame in reply.frames)
+
+        await reply.process_frame(LLMFullResponseStartFrame(), direction)
+        await reply.process_frame(LLMTextFrame('["sadness","gentle",0.8]\n我听到了。'), direction)
+        await reply.process_frame(LLMTextFrame('["sadness","gentle",0.8]我们慢慢说。'), direction)
+        assert not any(isinstance(frame, AggregatedTextFrame) for frame in reply.frames)
+        await reply.process_frame(LLMFullResponseEndFrame(), direction)
+        voice = reply.instructions
+        assert "温和" in voice
+
+        await reply.process_frame(LLMFullResponseStartFrame(), direction)
+        await reply.process_frame(LLMTextFrame('["happiness","cheerful",0.7]\n太好了。'), direction)
+        await reply.process_frame(LLMFullResponseEndFrame(), direction)
+        spoken = [frame.text for frame in reply.frames if isinstance(frame, AggregatedTextFrame)]
+        styles = [frame.style for frame in reply.frames if isinstance(frame, AvatarIntentFrame)]
+        assert spoken == ["我听到了。我们慢慢说。", "太好了。"]
+        assert styles == ["gentle", "cheerful"]
+        assert reply.instructions == voice
 
     asyncio.run(exercise())
 

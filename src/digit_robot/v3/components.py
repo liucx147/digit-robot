@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from uuid import uuid4
 
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     Frame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
@@ -17,6 +19,7 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.utils.text.base_text_aggregator import TextType
 
 from ..dialogue import validate_answer
 
@@ -26,6 +29,29 @@ AVATAR = {
     "manifest_path": "/assets/avatar-manifest.json",
     "supported_weights": ["jawOpen", "smile", "blink", "mouthWide", "mouthRound"],
 }
+
+_SPEAKING_STYLE = {
+    "gentle": "语气温和体贴，语速自然。",
+    "cheerful": "语气轻松亲切，语速自然。",
+    "calm": "语气平和清晰，语速自然。",
+    "serious": "语气认真平稳，语速自然。",
+}
+_REPEATED_INTENT = re.compile(
+    r'\[\s*"(?:happiness|sadness|anger|fear|surprise|disgust|neutral)"\s*,'
+    r'\s*"(?:gentle|cheerful|calm|serious)"\s*,\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\s*\]'
+)
+
+
+def _validated_intent(value):
+    if isinstance(value, list) and len(value) == 3:
+        value = {
+            "user_emotion": value[0],
+            "expression_intent": {"style": value[1], "intensity": value[2]},
+        }
+    try:
+        return validate_answer(json.dumps({**value, "reply": "校验"}))
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -37,10 +63,11 @@ class AvatarIntentFrame(SystemFrame):
 
 
 class ExpressionProcessor(FrameProcessor):
-    """Separate the optional first metadata line from speakable reply tokens."""
+    """Use current expression metadata and keep one speaking style per connection."""
 
-    def __init__(self):
+    def __init__(self, *, whole_reply: bool = False):
         super().__init__()
+        self._whole_reply = whole_reply
         self._buffer: str | None = ""
         self.instructions = ""
         self.reply_id: str | None = None
@@ -50,14 +77,20 @@ class ExpressionProcessor(FrameProcessor):
         if direction is not FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
             return
-        if isinstance(frame, (InterruptionFrame, LLMFullResponseStartFrame)):
-            self._buffer = ""
-            self.instructions = ""
+        if isinstance(frame, InterruptionFrame):
+            self._buffer = None if self._whole_reply else ""
             self.reply_id = None
-        elif isinstance(frame, LLMTextFrame) and self._buffer is not None:
-            self._buffer += frame.text
-            await self._finish_prefix(direction)
-            return
+        elif isinstance(frame, LLMFullResponseStartFrame):
+            self._buffer = ""
+            self.reply_id = None
+        elif isinstance(frame, LLMTextFrame) and not frame.skip_tts:
+            if self._buffer is not None:
+                self._buffer += frame.text
+                if not self._whole_reply:
+                    await self._finish_prefix(direction)
+                return
+            if self._whole_reply:
+                return
         elif isinstance(frame, LLMFullResponseEndFrame) and self._buffer:
             await self._finish_prefix(direction, end_of_response=True)
         await self.push_frame(frame, direction)
@@ -70,7 +103,7 @@ class ExpressionProcessor(FrameProcessor):
         reply = reply.removeprefix(marker).lstrip()
         if not reply:
             return
-        style, intensity, emotion = "calm", 0.0, "neutral"
+        validated = None
         if reply.startswith(("{", "[")):
             try:
                 value, end = json.JSONDecoder().raw_decode(reply)
@@ -80,31 +113,27 @@ class ExpressionProcessor(FrameProcessor):
                 _, _, reply = reply.partition("\n")
             else:
                 reply = reply[end:]
-                if isinstance(value, list) and len(value) == 3:
-                    value = {
-                        "user_emotion": value[0],
-                        "expression_intent": {"style": value[1], "intensity": value[2]},
-                    }
-                try:
-                    validated = validate_answer(json.dumps({**value, "reply": "校验"}))
-                    expression = validated["expression_intent"]
-                    style, intensity = expression["style"], expression["intensity"]
-                    emotion = validated["user_emotion"]
-                except (TypeError, ValueError):
-                    pass
+                validated = _validated_intent(value)
         self._buffer = None
-        reply = reply.lstrip()
-        if intensity:
-            self.instructions = {
-                "gentle": "语气温和体贴，语速自然。",
-                "cheerful": "语气轻快，语速自然。",
-                "calm": "语气平和，语速自然。",
-                "serious": "语气认真清晰，语速自然。",
-            }[style]
+        if self._whole_reply:
+            if validated is None and (embedded := _REPEATED_INTENT.search(reply)):
+                validated = _validated_intent(json.loads(embedded[0]))
+            reply = _REPEATED_INTENT.sub("", reply)
+        reply = reply.strip() if self._whole_reply else reply.lstrip()
+        if self._whole_reply and not reply:
+            return
+        style, intensity, emotion = "calm", 0.0, "neutral"
+        if validated is not None:
+            expression = validated["expression_intent"]
+            style, intensity = expression["style"], expression["intensity"]
+            emotion = validated["user_emotion"]
+        if not self.instructions:
+            self.instructions = _SPEAKING_STYLE[style] + "保持统一的声线和音量。"
         self.reply_id = uuid4().hex
         await self.push_frame(AvatarIntentFrame(self.reply_id, style, intensity, emotion), direction)
         if reply:
-            await self.push_frame(LLMTextFrame(reply), direction)
+            frame = AggregatedTextFrame(reply, text_type=TextType.SENTENCE) if self._whole_reply else LLMTextFrame(reply)
+            await self.push_frame(frame, direction)
 
 
 class AvatarProcessor(FrameProcessor):

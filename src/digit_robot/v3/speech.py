@@ -32,7 +32,15 @@ from pipecat.transcriptions.language import Language
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
 from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
+
+from .asr_segments import BYTES_PER_SECOND, join_transcripts
+
+
+# Keep enough headroom for deployed ASR services that reject streams over 60 seconds.
+_ASR_WINDOW_AT_PAUSE = 55 * BYTES_PER_SECOND
+_ASR_WINDOW_LIMIT = 58 * BYTES_PER_SECOND
+_ASR_WINDOW_OVERLAP = BYTES_PER_SECOND
 
 
 class StreamingSpeechTurn:
@@ -45,6 +53,11 @@ class StreamingSpeechTurn:
         self._pending: int | None = None
         self._partial: InterimTranscriptionFrame | None = None
         self._predicted = False
+        self._continuations: dict[int, int] = {}
+        self._confirmed = ""
+        self._raw_segments: list[str] = []
+        self._confirmed_samples: int | None = 0
+        self._overlap = 0
 
     def start_speech(self) -> int | None:
         self._pending = None
@@ -56,18 +69,26 @@ class StreamingSpeechTurn:
         self.active = True
         return self.stream
 
-    def request_final(self) -> int | None:
+    def request_final(self, *, continuation_overlap: int | None = None) -> int | None:
         if not self.active or self._pending is not None:
             return None
         self._sequence += 1
-        self._pending = self._sequence
-        return self._pending
+        if continuation_overlap is None:
+            self._pending = self._sequence
+        else:
+            self._continuations[self._sequence] = continuation_overlap
+        return self._sequence
 
     def reset(self):
         self.active = False
         self._pending = None
         self._partial = None
         self._predicted = False
+        self._continuations.clear()
+        self._confirmed = ""
+        self._raw_segments.clear()
+        self._confirmed_samples = 0
+        self._overlap = 0
 
     def predict(self) -> EagerTranscriptionFrame | None:
         frame = self._partial
@@ -89,15 +110,42 @@ class StreamingSpeechTurn:
         if not self.active or stream != self.stream:
             return None
         timestamp = datetime.now(timezone.utc).isoformat()
-        if kind == "partial" and text:
-            self._partial = InterimTranscriptionFrame(text, user_id, timestamp, language=Language.ZH)
+        combined = join_transcripts(self._confirmed, text, self._overlap)
+        if kind == "final" and sequence is not None:
+            if sequence in self._continuations:
+                details = result or {}
+                self._confirmed = combined
+                self._raw_segments.extend(details.get("raw_segments", [text]))
+                samples = details.get("audio_samples")
+                if self._confirmed_samples is not None and isinstance(samples, int):
+                    self._confirmed_samples += samples - self._overlap // 2
+                else:
+                    self._confirmed_samples = None
+                self._overlap = self._continuations.pop(sequence)
+            elif sequence == self._pending:
+                if self._raw_segments:
+                    details = result or {}
+                    result = {
+                        **{key: value for key, value in details.items() if key != "audio_samples"},
+                        "text": combined,
+                        "raw_segments": [*self._raw_segments, *details.get("raw_segments", [text])],
+                    }
+                    samples = details.get("audio_samples")
+                    if self._confirmed_samples is not None and isinstance(samples, int):
+                        result["audio_samples"] = self._confirmed_samples + samples - self._overlap // 2
+                self.reset()
+                if combined:
+                    return TranscriptionFrame(
+                        combined, user_id, timestamp, language=Language.ZH, result=result, finalized=True,
+                    )
+                return None
+            else:
+                return None
+        elif kind != "partial":
+            return None
+        if combined:
+            self._partial = InterimTranscriptionFrame(combined, user_id, timestamp, language=Language.ZH)
             return self._partial
-        if kind == "final" and sequence is not None and sequence == self._pending:
-            self.reset()
-            if text:
-                return TranscriptionFrame(
-                    text, user_id, timestamp, language=Language.ZH, result=result, finalized=True,
-                )
         return None
 
 
@@ -120,7 +168,9 @@ class LocalStreamingSTT(STTService):
         self._receiver: asyncio.Task | None = None
         self._outgoing: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=128)
         self._turn = StreamingSpeechTurn()
-        self._preroll: deque[bytes] = deque(maxlen=12)
+        self._preroll: deque[bytes] = deque(maxlen=24)
+        self._segment_size = 0
+        self._audio_tail = bytearray()
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
@@ -152,6 +202,11 @@ class LocalStreamingSTT(STTService):
     async def run_stt(self, audio: bytes) -> AsyncIterator[Frame | None]:
         if self._turn.active:
             await self._enqueue(audio)
+            self._segment_size += len(audio)
+            self._audio_tail.extend(audio)
+            del self._audio_tail[:-_ASR_WINDOW_OVERLAP]
+            if self._segment_size >= _ASR_WINDOW_LIMIT:
+                await self._continue_segment(bytes(self._audio_tail))
         else:
             self._preroll.append(audio)
         yield None
@@ -163,9 +218,28 @@ class LocalStreamingSTT(STTService):
             stream = self._turn.start_speech()
             if stream is not None:
                 await self._enqueue(json.dumps({"type": "start", "stream": stream}))
+                self._segment_size = 0
+                self._audio_tail.clear()
                 while self._preroll:
-                    await self._enqueue(self._preroll.popleft())
+                    audio = self._preroll.popleft()
+                    self._segment_size += len(audio)
+                    await self._enqueue(audio)
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and direction is FrameDirection.UPSTREAM:
+            if self._segment_size >= _ASR_WINDOW_AT_PAUSE:
+                await self._continue_segment(b"")
         await super().process_frame(frame, direction)
+
+    async def _continue_segment(self, overlap: bytes):
+        sequence = self._turn.request_final(continuation_overlap=len(overlap))
+        if sequence is None:
+            return
+        # One ordered socket carries all segments of this logical turn.
+        await self._enqueue(json.dumps({"type": "final", "sequence": sequence}))
+        await self._enqueue(json.dumps({"type": "start", "stream": self._turn.stream}))
+        self._segment_size = len(overlap)
+        self._audio_tail = bytearray(overlap)
+        if overlap:
+            await self._enqueue(overlap)
 
     async def predict_end(self):
         if self._eager_turns and (frame := self._turn.predict()) is not None:
@@ -193,6 +267,8 @@ class LocalStreamingSTT(STTService):
     async def reset(self):
         self._turn.reset()
         self._preroll.clear()
+        self._segment_size = 0
+        self._audio_tail.clear()
         await self._enqueue(json.dumps({"type": "reset"}))
 
     async def _send(self, connection: ClientConnection):
@@ -220,6 +296,8 @@ class LocalStreamingSTT(STTService):
                     if frame is None:
                         await self.push_frame(ProposedUserStoppedSpeakingFrame())
                     self._manual_final.set()
+        except ConnectionClosed as exc:
+            await self.push_error(f"Local streaming STT connection closed ({exc})", fatal=True, exception=exc)
         except (KeyError, ValueError, OSError, WebSocketException) as exc:
             await self.push_error("Local streaming STT failed", fatal=True, exception=exc)
 
@@ -242,7 +320,7 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
     """Ask for a final STT result after the local turn analyzer confirms an end."""
 
     def __init__(self, stt: LocalStreamingSTT):
-        super().__init__(params=SmartTurnParams(stop_secs=2.4))
+        super().__init__(params=SmartTurnParams(stop_secs=3.2))
         self._stt = stt
         self._voiced_samples = 0
         self._quiet_samples = 0
@@ -279,11 +357,11 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
 
     @property
     def pause_timeout(self) -> float:
-        return 2.4 if self._long_speech else 1.15
+        return 3.2 if self._long_speech else 1.15
 
     @property
     def _confirmed_pause(self) -> bool:
-        minimum = 1.75 if self._long_speech else 0.75
+        minimum = 2.5 if self._long_speech else 0.75
         return self._semantic_end and self._quiet_samples >= minimum * self.sample_rate
 
     async def finalize_turn(self):

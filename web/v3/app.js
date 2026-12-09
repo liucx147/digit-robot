@@ -7,6 +7,9 @@ let client;
 let session;
 let micEnabled = false;
 let micRequested = false;
+const transcriptHistory = [];
+const pendingTranscripts = [];
+let transcriptCommitted = false;
 let trackSource;
 let gain;
 let analyser;
@@ -56,6 +59,13 @@ function setAutomaticMic(current, enabled) {
     setMic(false);
     element('status').textContent = '已连接。麦克风操作失败，可以重试或发送文字。';
   }
+}
+
+function showTranscript(preview = '') {
+  const panel = element('transcript');
+  const nearBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 8;
+  panel.textContent = [...transcriptHistory, ...pendingTranscripts, preview].filter(Boolean).join('\n\n');
+  if (nearBottom) panel.scrollTop = panel.scrollHeight;
 }
 
 async function withDeadline(promise, milliseconds) {
@@ -175,6 +185,14 @@ function serverMessage(message) {
   lastSequence = message.seq;
   epoch = message.session_epoch;
   switch (message.type) {
+    case 'asr.turn':
+      if (typeof message.payload?.text === 'string' && message.payload.text.trim()) {
+        transcriptHistory.push(message.payload.text.trim());
+        pendingTranscripts.length = 0;
+        transcriptCommitted = true;
+        showTranscript();
+      }
+      break;
     case 'asr.input_finished':
       element('microphone').disabled = !connected;
       element('status').textContent = message.payload.ok ? '长句录入已结束。' : '长句转写超时，可以重新录入。';
@@ -335,6 +353,10 @@ element('connect').addEventListener('click', async () => {
     if (!response.ok) throw new Error('无法建立会话');
     session = await response.json();
     if (longInput && !session.long_input) throw new Error('当前语音服务尚未启用长句录入。');
+    transcriptHistory.length = 0;
+    pendingTranscripts.length = 0;
+    transcriptCommitted = false;
+    showTranscript();
     const current = new PipecatClient({
       transport: new SmallWebRTCTransport({ iceServers: [] }),
       enableMic: false,
@@ -378,7 +400,13 @@ element('connect').addEventListener('click', async () => {
           }
         },
         onUserTranscript: data => {
-          if (client === current) element('transcript').textContent = data.text;
+          if (client !== current || transcriptCommitted) return;
+          if (data.final && data.text.trim()) {
+            pendingTranscripts.push(data.text.trim());
+            showTranscript();
+          } else {
+            showTranscript(data.text);
+          }
         },
         onBotTtsText: data => {
           if (client === current) element('reply').textContent += data.text;
@@ -388,6 +416,7 @@ element('connect').addEventListener('click', async () => {
         },
         onUserStartedSpeaking: () => {
           if (client !== current) return;
+          transcriptCommitted = false;
           suspendAudio();
           if (micEnabled && !session.long_input) element('status').textContent = '正在听你说话…';
         },
@@ -444,7 +473,8 @@ element('microphone').addEventListener('click', async () => {
     if (client !== current) return;
     setMic(enabled);
     if (enabled && session.long_input) {
-      element('transcript').textContent = '';
+      transcriptCommitted = false;
+      showTranscript();
       element('status').textContent = '正在录入长句，说完后点击结束长句。';
     } else if (session.long_input) {
       current.sendClientMessage('asr.finish');

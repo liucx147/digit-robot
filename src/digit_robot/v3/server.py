@@ -173,7 +173,8 @@ def _voice_worker(
     async def send_business_event(event):
         await worker.rtvi.send_server_message(event)
 
-    expression = ExpressionProcessor()
+    # A fresh CustomVoice request for each sentence restarts acoustic generation.
+    expression = ExpressionProcessor(whole_reply=not settings.tts_bistream)
     avatar = AvatarProcessor(session.session_id, send_business_event)
     memory = Mem0MemoryProcessor(
         session.profile, index, reply_instruction=None if session.long_input else automatic_voice_instruction,
@@ -211,6 +212,11 @@ def _voice_worker(
     @aggregators.user().event_handler("on_user_turn_stop_timeout")
     async def turn_timeout(_):
         await stt.reset()
+
+    @aggregators.user().event_handler("on_user_turn_stopped")
+    async def transcript_committed(_, __, message):
+        if message.content:
+            await avatar.announce("asr.turn", {"text": message.content})
 
     @transport.event_handler("on_client_disconnected")
     async def disconnected(_, __):

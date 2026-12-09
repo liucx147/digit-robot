@@ -32,7 +32,7 @@ def _cut(pcm: bytearray) -> tuple[int, int]:
     return 0, 0
 
 
-def _join(left: str, right: str, overlap: int) -> str:
+def join_transcripts(left: str, right: str, overlap: int) -> str:
     right = right.strip()
     if not left or not right:
         return left or right
@@ -98,7 +98,7 @@ class SegmentedASR:
         while (boundary := _cut(self._pcm))[0]:
             end, overlap = boundary
             raw = self._decode(self._pcm[:end])
-            self._committed = _join(self._committed, raw, self._overlap)
+            self._committed = join_transcripts(self._committed, raw, self._overlap)
             self._raw.append(raw)
             del self._pcm[:end - overlap]
             self._overlap = overlap
@@ -107,7 +107,7 @@ class SegmentedASR:
         if self._fed < len(self._pcm):
             self._model.streaming_transcribe(self._samples(self._pcm[self._fed:]), self._stream)
             self._fed = len(self._pcm)
-        return _join(self._committed, self._stream.text, self._overlap)
+        return join_transcripts(self._committed, self._stream.text, self._overlap)
 
     def finalize(self) -> tuple[str, list[str]]:
         # A pause decision can be withdrawn. Keep this snapshot out of the committed prefix.
@@ -123,4 +123,4 @@ class SegmentedASR:
             raw = self._model.finish_streaming_transcribe(copy(self._stream)).text
         if not raw.strip():
             raw = self._decode(self._pcm)
-        return _join(self._committed, raw, self._overlap), [*self._raw, raw]
+        return join_transcripts(self._committed, raw, self._overlap), [*self._raw, raw]

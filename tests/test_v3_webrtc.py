@@ -72,6 +72,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
     final_seen = threading.Event()
     heard_second_phrase = threading.Event()
     llm_messages = []
+    tts_requests = []
     final_text = (
         "我在做面向访客的语音导览。展厅背景噪声很大，怎么采集测试录音？"
         "我只有一个小时，想分别测试人声和风机干扰。请根据这些限制给一个能直接执行的安排。"
@@ -83,6 +84,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
         "我希望降低端侧推理延迟，同时提高长语句识别准确率。",
         "你觉得我现在最应该优先优化哪个部分？",
     ]
+    second_transcript = "请接着讲下一段。"
 
     @models.get("/health")
     @models.get("/v1/models")
@@ -114,20 +116,25 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                 stream_id = command["stream"]
                 partial_sent = False
             elif command["type"] == "final":
+                text = second_transcript if input_mode == "microphone" and final_seen.is_set() else final_text
                 final_seen.set()
                 await socket.send_json({
                     "type": "final", "stream": stream_id,
-                    "sequence": command["sequence"], "text": final_text,
+                    "sequence": command["sequence"], "text": text,
                 })
 
     @models.post("/v1/chat/completions")
     async def llm(request: Request):
         llm_messages.append((await request.json())["messages"])
-        reply = f"你好，第{len(llm_messages)}轮。" if input_mode == "dialogue" else "你好。"
-        event = {"choices": [{"delta": {"content": reply}, "index": 0}]}
+        if input_mode == "dialogue":
+            emotion = '["sadness","gentle",0.8]' if len(llm_messages) == 1 else '["happiness","cheerful",0.8]'
+            parts = [emotion + "\n", f"你好，第{len(llm_messages)}轮。", "我们接着聊。"]
+        else:
+            parts = ["你好。"]
+        events = [{"choices": [{"delta": {"content": part}, "index": 0}]} for part in parts]
         return StreamingResponse(
             [
-                f"data: {json.dumps(event, ensure_ascii=False)}\n\n",
+                *(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events),
                 'data: {"choices":[{"delta":{},"index":0,"finish_reason":"stop"}]}\n\n',
                 "data: [DONE]\n\n",
             ],
@@ -135,7 +142,8 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
         )
 
     @models.post("/v1/audio/speech")
-    async def tts():
+    async def tts(request: Request):
+        tts_requests.append(await request.json())
         pcm = b"".join(struct.pack("<h", round(7000 * math.sin(i * math.pi / 36))) for i in range(960))
 
         async def chunks():
@@ -245,7 +253,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                     for index, utterance in enumerate(dialogue, start=1):
                         page.get_by_label("发送文字").fill(utterance)
                         page.get_by_role("button", name="发送", exact=True).click()
-                        expect(page.locator("#reply")).to_have_text(f"你好，第{index}轮。", timeout=16000)
+                        expect(page.locator("#reply")).to_have_text(f"你好，第{index}轮。我们接着聊。", timeout=16000)
                 else:
                     page.get_by_label("发送文字").fill(final_text if input_mode == "long_text" else "请打个招呼")
                     page.get_by_role("button", name="发送", exact=True).click()
@@ -258,6 +266,12 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                     assert user_text == dialogue[-1]
                     for fact in ("资源受限", "Qwen3-ASR", "Qwen3-TTS", "端侧推理延迟", "长语句识别准确率"):
                         assert fact in system_text
+                    assert [row["input"] for row in tts_requests] == [
+                        f"你好，第{index}轮。我们接着聊。" for index in range(1, len(dialogue) + 1)
+                    ]
+                    assert {row["voice"] for row in tts_requests} == {"vivian"}
+                    assert "温和" in tts_requests[0]["instructions"]
+                    assert len({row["instructions"] for row in tts_requests}) == 1
                 else:
                     assert user_text == ("请打个招呼" if input_mode == "text" else final_text)
                 if input_mode in ("long", "long_text"):
@@ -289,6 +303,10 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                     expect(page.get_by_role("button", name="打开麦克风", exact=True)).to_be_visible()
                     page.get_by_role("button", name="打开麦克风", exact=True).click()
                     expect(page.get_by_role("button", name="暂停麦克风", exact=True)).to_be_visible(timeout=8000)
+                    page.evaluate("window.playTestSpeech(1)")
+                    expect(page.locator("#transcript")).to_have_text(
+                        "你好。\n\n" + second_transcript, timeout=15000,
+                    )
                 page.get_by_role("button", name="断开", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("已断开")
             finally:
