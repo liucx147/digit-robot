@@ -6,6 +6,7 @@ let audio;
 let client;
 let session;
 let micEnabled = false;
+let micRequested = false;
 let trackSource;
 let gain;
 let analyser;
@@ -40,8 +41,21 @@ function setMic(value) {
   micEnabled = value;
   element('microphone').textContent = session?.long_input
     ? (value ? '结束长句' : '开始长句')
-    : (value ? '关闭麦克风' : '打开麦克风');
+    : (value ? '暂停麦克风' : micRequested ? '取消开启' : '打开麦克风');
   element('microphone').setAttribute('aria-pressed', String(value));
+}
+
+function setAutomaticMic(current, enabled) {
+  micRequested = enabled;
+  setMic(false);
+  element('status').textContent = enabled ? '已连接，正在开启麦克风…' : '已连接，麦克风已暂停。';
+  try {
+    current.enableMic(enabled);
+  } catch {
+    micRequested = false;
+    setMic(false);
+    element('status').textContent = '已连接。麦克风操作失败，可以重试或发送文字。';
+  }
 }
 
 async function withDeadline(promise, milliseconds) {
@@ -206,6 +220,7 @@ async function disconnect() {
   isolatingPreviousAudio = false;
   epoch = 0;
   lastSequence = 0;
+  micRequested = false;
   setMic(false);
   setConnected(false);
 }
@@ -326,7 +341,35 @@ element('connect').addEventListener('click', async () => {
       enableCam: false,
       callbacks: {
         onTrackStarted: (track, peer) => {
-          if (client === current) bindTrack(track, peer);
+          if (client !== current) return;
+          if (peer?.local && track.kind === 'audio' && !session.long_input) {
+            if (micRequested) {
+              setMic(true);
+              element('status').textContent = '已连接，正在倾听。';
+            } else if (connected) {
+              current.enableMic(false);
+            }
+            return;
+          }
+          bindTrack(track, peer);
+        },
+        onTrackStopped: (track, peer) => {
+          if (client === current && !session.long_input && peer?.local && track.kind === 'audio' && micEnabled) {
+            micRequested = false;
+            setMic(false);
+            element('status').textContent = '已连接，麦克风已暂停。';
+          }
+        },
+        onDeviceError: error => {
+          if (client !== current || session.long_input || !error.devices?.includes('mic')) return;
+          micRequested = false;
+          setMic(false);
+          const reason = {
+            permissions: '请允许麦克风权限',
+            'in-use': '麦克风被占用',
+            'not-found': '未找到麦克风',
+          }[error.type] || '麦克风暂时不可用';
+          element('status').textContent = `已连接。${reason}，可以重试或发送文字。`;
         },
         onDisconnected: () => {
           if (client === current && connected) {
@@ -344,7 +387,24 @@ element('connect').addEventListener('click', async () => {
           if (client === current) serverMessage(message);
         },
         onUserStartedSpeaking: () => {
-          if (client === current) suspendAudio();
+          if (client !== current) return;
+          suspendAudio();
+          if (micEnabled && !session.long_input) element('status').textContent = '正在听你说话…';
+        },
+        onUserStoppedSpeaking: () => {
+          if (client === current && micEnabled && !session.long_input) {
+            element('status').textContent = '正在理解刚才的话…';
+          }
+        },
+        onBotStartedSpeaking: () => {
+          if (client === current && micEnabled && !session.long_input) {
+            element('status').textContent = '正在回复…';
+          }
+        },
+        onBotStoppedSpeaking: () => {
+          if (client === current && micEnabled && !session.long_input) {
+            element('status').textContent = '已连接，正在倾听。';
+          }
         },
         onError: () => {
           if (client === current) element('status').textContent = '语音服务出错，可断开后重试。';
@@ -358,7 +418,11 @@ element('connect').addEventListener('click', async () => {
     setConnected(true);
     setMic(false);
     observationFrame = requestAnimationFrame(observeAudio);
-    element('status').textContent = '已连接。可打开麦克风或发送文字。';
+    if (session.long_input) {
+      element('status').textContent = '已连接。可开始长句或发送文字。';
+    } else {
+      setAutomaticMic(current, true);
+    }
   } catch (error) {
     await disconnect();
     element('status').textContent = `连接失败。${error.message}`;
@@ -367,6 +431,11 @@ element('connect').addEventListener('click', async () => {
 
 element('microphone').addEventListener('click', async () => {
   const current = client;
+  if (!current) return;
+  if (!session.long_input) {
+    setAutomaticMic(current, !micRequested);
+    return;
+  }
   const button = element('microphone');
   button.disabled = true;
   try {

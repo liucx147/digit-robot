@@ -40,9 +40,6 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
 from pipecat.turns.user_stop.eager_match_policy import ExactMatch
 from pipecat.turns.user_stop.eager_user_turn_stop_strategy import EagerUserTurnStopStrategy
-from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
-    TurnAnalyzerUserTurnStopStrategy,
-)
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
@@ -52,7 +49,7 @@ from .asr_segments import MAX_TURN_SECONDS
 from .bistream_tts import BistreamTTS
 from .components import AVATAR, AvatarProcessor, ExpressionProcessor
 from .memory import AuthorizedProfile, LocalMem0Index, Mem0MemoryProcessor, V3Profiles
-from .speech import LocalStreamingSTT, LocalStreamingTTS, ManualTurnStop, StreamingSmartTurn
+from .speech import AdaptiveTurnStop, LocalStreamingSTT, LocalStreamingTTS, ManualTurnStop, StreamingSmartTurn
 
 
 VOICE_DIALOGUE_INSTRUCTION = (
@@ -83,6 +80,10 @@ LONG_INPUT_SYSTEM_INSTRUCTION = VOICE_DIALOGUE_INSTRUCTION + (
     "用自然完整的口语句，通常两句，简单问题一句即可，复杂问题可补一句，总计不超过80字，不用 Markdown。"
     '\n首行格式示例：["neutral","calm",0.3]'
 )
+
+
+def automatic_voice_instruction(text: str) -> str:
+    return LONG_INPUT_SYSTEM_INSTRUCTION if len(text.strip()) >= 60 else VOICE_SYSTEM_INSTRUCTION
 
 
 @dataclass(frozen=True)
@@ -145,7 +146,7 @@ def _voice_worker(
     stt = LocalStreamingSTT(settings.asr_url, eager_turns=eager, manual_end=session.long_input)
     stop: list[BaseUserTurnStopStrategy] = (
         [ManualTurnStop()] if session.long_input
-        else [TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StreamingSmartTurn(stt))]
+        else [AdaptiveTurnStop(StreamingSmartTurn(stt))]
     )
     if eager:
         stop.append(EagerUserTurnStopStrategy(match_policy=ExactMatch(), speculation_timeout=2.0))
@@ -156,7 +157,8 @@ def _voice_worker(
         user_params=LLMUserAggregatorParams(
             vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.096, stop_secs=0.096)),
             user_turn_strategies=UserTurnStrategies(stop=stop),
-            user_turn_stop_timeout=MAX_TURN_SECONDS + 15 if session.long_input else 4.0,
+            user_turn_stop_timeout=MAX_TURN_SECONDS + 15 if session.long_input else 12.0,
+            empty_user_turn=None,
         ),
     )
     llm = OpenAILLMService(
@@ -173,7 +175,9 @@ def _voice_worker(
 
     expression = ExpressionProcessor()
     avatar = AvatarProcessor(session.session_id, send_business_event)
-    memory = Mem0MemoryProcessor(session.profile, index)
+    memory = Mem0MemoryProcessor(
+        session.profile, index, reply_instruction=None if session.long_input else automatic_voice_instruction,
+    )
     session.memory = memory
     if settings.tts_bistream:
         endpoint = httpx.URL(settings.tts_url)
@@ -196,7 +200,7 @@ def _voice_worker(
         ),
         processor_unusable_policy=ProcessorUnusablePolicy.CANCEL,
         rtvi_observer_params=RTVIObserverParams(bot_llm_enabled=False, llm_raw_text_enabled=False),
-        idle_timeout_secs=MAX_TURN_SECONDS + 15 if session.long_input else 120,
+        idle_timeout_secs=MAX_TURN_SECONDS + 15 if session.long_input else None,
         conversation_id=session.session_id,
     )
 

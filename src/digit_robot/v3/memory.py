@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +154,10 @@ class LocalMem0Index:
 class Mem0MemoryProcessor(FrameProcessor):
     """Take the current authorized snapshot without waiting for semantic recall."""
 
-    def __init__(self, profile: AuthorizedProfile | None, index: RecallIndex | None):
+    def __init__(
+        self, profile: AuthorizedProfile | None, index: RecallIndex | None,
+        *, reply_instruction: Callable[[str], str] | None = None,
+    ):
         super().__init__()
         self._profile = profile
         self._index = index
@@ -161,6 +165,7 @@ class Mem0MemoryProcessor(FrameProcessor):
         self._turn_snapshot: tuple[str, ...] | None = None
         self._search: asyncio.Task | None = None
         self._conversation = ConversationMemory()
+        self._reply_instruction = reply_instruction
 
     def update(self, profile: AuthorizedProfile | None):
         self._profile = profile
@@ -203,9 +208,16 @@ class Mem0MemoryProcessor(FrameProcessor):
                 facts = self._available() if self._turn_snapshot is None else self._turn_snapshot
                 context = frame.context
                 original = context.get_messages()
+                last = original[-1] if original else None
+                instruction = None
+                if self._reply_instruction and isinstance(last, dict) and last.get("role") == "user":
+                    content = last.get("content")
+                    if isinstance(content, str):
+                        instruction = self._reply_instruction(content)
                 window = self._conversation.prepare(
                     original, commit=not frame.speculation,
                     reserved=40 + sum(map(len, facts)) if facts else 0,
+                    instruction=instruction,
                 )
                 if not frame.speculation and window.retained != original:
                     context.set_messages(window.retained)

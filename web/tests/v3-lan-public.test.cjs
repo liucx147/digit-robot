@@ -44,6 +44,10 @@ test('V3 renders Lan and drives the mouth with played audio, closing it on stop'
         sendClientMessage(name) {
           if (name === 'audio.started') window.heardV3Audio = true;
         }
+        enableMic(enable) {
+          const notify = enable ? 'onTrackStarted' : 'onTrackStopped';
+          this.callbacks[notify]({ kind: 'audio' }, { local: true });
+        }
       }
     `,
   }));
@@ -57,6 +61,7 @@ test('V3 renders Lan and drives the mouth with played audio, closing it on stop'
   assert.notEqual(await frame(), idle);
   await page.getByLabel('预览表情').selectOption('calm');
   await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.getByRole('button', { name: '暂停麦克风', exact: true }).waitFor();
   await page.getByLabel('发送文字').fill('你好');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.waitForFunction(() => window.heardV3Audio && document.querySelector('#avatar-stage').dataset.interaction === 'Speaking');

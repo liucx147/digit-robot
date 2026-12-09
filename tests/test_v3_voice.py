@@ -220,22 +220,84 @@ def test_smart_turn_waits_through_natural_pauses_in_long_speech():
         turn._predict_endpoint = lambda _: {"probability": 0.98, "prediction": 1}
         pcm = bytes(640)  # 20 ms of valid PCM frames with scripted VAD decisions.
         try:
-            for _ in range(500):
+            for _ in range(50):
                 assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
             assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
-            for _ in range(36):
-                assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
-            assert stt.finals == 0
-            for _ in range(49):
-                assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
-            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
-            for _ in range(49):
+            for _ in range(37):
                 assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
             assert turn.append_audio(pcm, False) is EndOfTurnState.COMPLETE
             assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.COMPLETE
             assert stt.finals == 1
+            turn.clear()
+            for _ in range(500):
+                assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
+            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
+            for _ in range(65):
+                assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
+            assert stt.finals == 1
+            for _ in range(49):
+                assert turn.append_audio(pcm, True) is EndOfTurnState.INCOMPLETE
+            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.INCOMPLETE
+            for _ in range(87):
+                assert turn.append_audio(pcm, False) is EndOfTurnState.INCOMPLETE
+            assert turn.append_audio(pcm, False) is EndOfTurnState.COMPLETE
+            assert (await turn.analyze_end_of_turn())[0] is EndOfTurnState.COMPLETE
+            assert stt.finals == 2
         finally:
             await turn.cleanup()
+
+    asyncio.run(exercise())
+
+
+def test_turn_stops_without_silence_packets_and_cancels_a_pause_if_speech_resumes():
+    from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
+    from pipecat.clocks.system_clock import SystemClock
+    from pipecat.frames.frames import VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame
+    from pipecat.processors.frame_processor import FrameProcessorSetup
+    from pipecat.utils.asyncio.task_manager import TaskManager
+
+    from digit_robot.v3.speech import AdaptiveTurnStop
+
+    class Analyzer:
+        pause_timeout = 0.025
+        finals = 0
+
+        def __init__(self):
+            self.finalized = asyncio.Event()
+
+        def set_sample_rate(self, rate):
+            assert rate == 16_000
+
+        def update_vad_start_secs(self, _):
+            pass
+
+        async def analyze_end_of_turn(self):
+            return EndOfTurnState.INCOMPLETE, None
+
+        async def finalize_turn(self):
+            self.finals += 1
+            self.finalized.set()
+
+        async def cleanup(self):
+            pass
+
+    async def exercise():
+        analyzer = Analyzer()
+        strategy = AdaptiveTurnStop(analyzer)
+        await strategy.setup(FrameProcessorSetup(
+            clock=SystemClock(), task_manager=TaskManager(), pipeline_worker=None,
+        ))
+        try:
+            await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.096))
+            await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.096))
+            await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.096))
+            await asyncio.sleep(2 * analyzer.pause_timeout)
+            assert analyzer.finals == 0
+            await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.096))
+            await asyncio.wait_for(analyzer.finalized.wait(), timeout=1)
+            assert analyzer.finals == 1
+        finally:
+            await strategy.cleanup()
 
     asyncio.run(exercise())
 

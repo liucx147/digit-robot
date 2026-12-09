@@ -22,6 +22,7 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
     UserTurnResponseCancelFrame,
     VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import STTSettings, TTSSettings
@@ -29,6 +30,7 @@ from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService, TextAggregationMode
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
+from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
@@ -240,7 +242,7 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
     """Ask for a final STT result after the local turn analyzer confirms an end."""
 
     def __init__(self, stt: LocalStreamingSTT):
-        super().__init__(params=SmartTurnParams(stop_secs=1.45))
+        super().__init__(params=SmartTurnParams(stop_secs=2.4))
         self._stt = stt
         self._voiced_samples = 0
         self._quiet_samples = 0
@@ -266,42 +268,89 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
             self._semantic_end = False
         elif self.speech_triggered:
             self._quiet_samples += samples
-        self._stop_ms = 1450 if self._long_speech else 800
+        self._stop_ms = round(self.pause_timeout * 1000)
         result = super().append_audio(buffer, is_speech)
         self._silence_end = result == EndOfTurnState.COMPLETE or self._confirmed_pause
         return EndOfTurnState.COMPLETE if self._silence_end else result
 
     @property
     def _long_speech(self) -> bool:
-        return self._voiced_samples >= 8 * self.sample_rate
+        return self._voiced_samples >= 2.5 * self.sample_rate
+
+    @property
+    def pause_timeout(self) -> float:
+        return 2.4 if self._long_speech else 1.15
 
     @property
     def _confirmed_pause(self) -> bool:
-        return self._semantic_end and self._quiet_samples >= self.sample_rate
+        minimum = 1.75 if self._long_speech else 0.75
+        return self._semantic_end and self._quiet_samples >= minimum * self.sample_rate
+
+    async def finalize_turn(self):
+        # A resumed utterance may invalidate this request before the ASR result.
+        # Keep the turn's speaking duration until Pipecat actually closes the turn.
+        super().clear()
+        self._quiet_samples = 0
+        self._semantic_end = self._silence_end = False
+        await self._stt.finalize()
 
     async def analyze_end_of_turn(self):
         if self._silence_end:
-            self.clear()
-            await self._stt.finalize()
+            await self.finalize_turn()
             return EndOfTurnState.COMPLETE, None
-        await self._stt.predict_end()
         if not self._long_speech:
-            state, metrics = await super().analyze_end_of_turn()
-            if state == EndOfTurnState.COMPLETE:
-                self.clear()
-                await self._stt.finalize()
-            return state, metrics
-        # The base analyzer clears the buffered speech immediately on a positive
-        # prediction. For longer speech, wait for a sustained pause.
+            await self._stt.predict_end()
+        # Let a positive prediction shorten the pause without clearing the
+        # utterance while the user still has time to resume.
         state, metrics = await asyncio.get_running_loop().run_in_executor(
             self._model_executor, self._process_speech_segment, self._audio_buffer,
         )
         self._semantic_end = state == EndOfTurnState.COMPLETE
         if self._confirmed_pause:
-            self.clear()
-            await self._stt.finalize()
+            await self.finalize_turn()
             return EndOfTurnState.COMPLETE, metrics
         return EndOfTurnState.INCOMPLETE, metrics
+
+
+class AdaptiveTurnStop(TurnAnalyzerUserTurnStopStrategy):
+    """Finalize after a sustained pause even if WebRTC stops delivering silence."""
+
+    def __init__(self, analyzer: StreamingSmartTurn):
+        super().__init__(turn_analyzer=analyzer)
+        self._speech = analyzer
+        self._pause_task: asyncio.Task | None = None
+
+    async def process_frame(self, frame: Frame):
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            await self._cancel_pause()
+        await super().process_frame(frame)
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and not self._turn_complete:
+            await self._cancel_pause()
+            self._pause_task = self.task_manager.create_task(
+                self._after_pause(self._speech.pause_timeout), f"{self}::speech_pause",
+            )
+
+    async def handle_user_turn_stopped(self):
+        await self._cancel_pause()
+        await super().handle_user_turn_stopped()
+
+    async def cleanup(self):
+        await self._cancel_pause()
+        await super().cleanup()
+
+    async def _cancel_pause(self):
+        if self._pause_task is not None:
+            await self.task_manager.cancel_task(self._pause_task)
+            self._pause_task = None
+
+    async def _after_pause(self, seconds: float):
+        try:
+            await asyncio.sleep(seconds)
+        finally:
+            self._pause_task = None
+        if not self._turn_complete:
+            self._turn_complete = True
+            await self._speech.finalize_turn()
 
 
 class LocalStreamingTTS(TTSService):

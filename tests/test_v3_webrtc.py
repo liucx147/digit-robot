@@ -46,6 +46,7 @@ def listening(app):
 
 @pytest.mark.parametrize("input_mode,avatar_available", [
     ("text", True), ("microphone", True), ("long", True), ("text", False), ("dialogue", True),
+    ("long_text", True),
 ])
 def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypatch):
     import asyncio
@@ -69,11 +70,12 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
 
     models = FastAPI()
     final_seen = threading.Event()
-    pcm_count = 0
+    heard_second_phrase = threading.Event()
     llm_messages = []
     final_text = (
         "我在做面向访客的语音导览。展厅背景噪声很大，怎么采集测试录音？"
-        if input_mode == "long" else "你好。"
+        "我只有一个小时，想分别测试人声和风机干扰。请根据这些限制给一个能直接执行的安排。"
+        if input_mode in ("long", "long_text") else "你好。"
     )
     dialogue = [
         "我正在研究资源受限环境下的语音交互模型压缩与推理优化。",
@@ -89,22 +91,23 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
 
     @models.websocket("/stream")
     async def asr(socket: WebSocket):
-        nonlocal pcm_count
         await socket.accept()
         stream_id = None
         partial_sent = False
+        last_audible_at = None
         while True:
             event = await socket.receive()
             if event["type"] == "websocket.disconnect":
                 return
             if (pcm := event.get("bytes")) is not None:
-                pcm_count += len(pcm)
-                if (
-                    not partial_sent and stream_id is not None
-                    and any(abs(sample) > 450 for (sample,) in struct.iter_unpack("<h", pcm))
-                ):
-                    await socket.send_json({"type": "partial", "stream": stream_id, "text": "你"})
-                    partial_sent = True
+                if stream_id is not None and any(abs(sample) > 450 for (sample,) in struct.iter_unpack("<h", pcm)):
+                    now = time.monotonic()
+                    if last_audible_at is not None and now - last_audible_at >= 1.0:
+                        heard_second_phrase.set()
+                    last_audible_at = now
+                    if not partial_sent:
+                        await socket.send_json({"type": "partial", "stream": stream_id, "text": "你"})
+                        partial_sent = True
                 continue
             command = json.loads(event["text"])
             if command["type"] == "start":
@@ -175,12 +178,15 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                           const buffer = await context.decodeAudioData(await audio.arrayBuffer());
                           await context.resume();
                           const start = context.currentTime + 0.25;
+                          let lastSource;
                           for (let index = 0; index < repeats; index++) {
                             const source = context.createBufferSource();
                             source.buffer = buffer;
                             source.connect(destination);
                             source.start(start + index * (buffer.duration + 2));
+                            lastSource = source;
                           }
+                          await new Promise(resolve => { lastSource.onended = resolve; });
                         };
                         return destination.stream;
                       };
@@ -210,6 +216,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                 """)
                 page.goto(f"http://127.0.0.1:{port}/")
                 if input_mode == "long":
+                    page.get_by_text("语音选项", exact=True).click()
                     page.get_by_role("checkbox", name="长句录入", exact=False).check()
                 page.get_by_role("button", name="连接", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("已连接", timeout=18000)
@@ -218,8 +225,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                 else:
                     expect(page.locator("#avatar-status")).to_contain_text("本地头像不可用", timeout=8000)
                 if input_mode == "microphone":
-                    page.get_by_role("button", name="打开麦克风", exact=True).click()
-                    expect(page.get_by_role("button", name="关闭麦克风", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="暂停麦克风", exact=True)).to_be_visible(timeout=8000)
                     page.wait_for_function("typeof window.playTestSpeech === 'function'")
                     page.evaluate("window.playTestSpeech(1)")
                     expect(page.locator("#transcript")).to_contain_text("你好。", timeout=15000)
@@ -229,10 +235,9 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                     page.wait_for_function("typeof window.playTestSpeech === 'function'")
                     page.evaluate("window.playTestSpeech(2)")
                     expect(page.locator("#transcript")).to_contain_text("你", timeout=12000)
-                    page.wait_for_timeout(3500)  # Includes two seconds of silence and the next phrase.
+                    assert heard_second_phrase.wait(timeout=8)
                     assert not final_seen.is_set()
                     assert not llm_messages
-                    assert pcm_count >= 3 * 32_000
                     page.get_by_role("button", name="结束长句", exact=True).click()
                     expect(page.locator("#transcript")).to_have_text(final_text, timeout=15000)
                     expect(page.get_by_role("button", name="开始长句", exact=True)).to_be_enabled()
@@ -242,7 +247,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                         page.get_by_role("button", name="发送", exact=True).click()
                         expect(page.locator("#reply")).to_have_text(f"你好，第{index}轮。", timeout=16000)
                 else:
-                    page.get_by_label("发送文字").fill("请打个招呼")
+                    page.get_by_label("发送文字").fill(final_text if input_mode == "long_text" else "请打个招呼")
                     page.get_by_role("button", name="发送", exact=True).click()
                 expect(page.locator("#reply")).to_contain_text("你好", timeout=16000)
                 messages = llm_messages[-1]
@@ -255,7 +260,7 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                         assert fact in system_text
                 else:
                     assert user_text == ("请打个招呼" if input_mode == "text" else final_text)
-                if input_mode == "long":
+                if input_mode in ("long", "long_text"):
                     assert "结合用户明确提到的具体信息" in system_text
                     assert "不超过8字" not in system_text
                 else:
@@ -279,6 +284,11 @@ def test_browser_generates_web_rtc_audio(input_mode, avatar_available, monkeypat
                       };
                     }""")
                     raise AssertionError(f"Browser audio was silent: {observed}") from error
+                if input_mode == "microphone":
+                    page.get_by_role("button", name="暂停麦克风", exact=True).click()
+                    expect(page.get_by_role("button", name="打开麦克风", exact=True)).to_be_visible()
+                    page.get_by_role("button", name="打开麦克风", exact=True).click()
+                    expect(page.get_by_role("button", name="暂停麦克风", exact=True)).to_be_visible(timeout=8000)
                 page.get_by_role("button", name="断开", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("已断开")
             finally:

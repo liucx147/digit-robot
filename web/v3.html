@@ -53,14 +53,17 @@
       </form>
       <p id="profile-status" role="status"></p>
     </details>
-    <label><input type="checkbox" id="long-input"> 长句录入（说完后手动结束）</label>
     <div class="buttons">
       <button type="button" id="connect">连接</button>
       <button type="button" id="microphone" disabled aria-pressed="false">打开麦克风</button>
       <button type="button" id="stop" disabled>停止回复</button>
       <button type="button" id="disconnect" disabled>断开</button>
     </div>
-    <p id="status" role="status">尚未连接。</p>
+    <p id="status" role="status">连接后可以直接说话。</p>
+    <details id="voice-options">
+      <summary>语音选项</summary>
+      <label><input type="checkbox" id="long-input"> 长句录入（说完后手动结束）</label>
+    </details>
     <label for="transcript">转录</label>
     <p id="transcript" aria-live="polite"></p>
     <form id="text-form">

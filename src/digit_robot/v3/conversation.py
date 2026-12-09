@@ -240,7 +240,10 @@ class ConversationMemory:
         self._archive: list[_Turn] = []
         self._retired = 0
 
-    def prepare(self, messages: list[dict], *, commit: bool = True, reserved: int = 0) -> ContextWindow:
+    def prepare(
+        self, messages: list[dict], *, commit: bool = True, reserved: int = 0,
+        instruction: str | None = None,
+    ) -> ContextWindow:
         if not messages or any(
             not isinstance(message, dict)
             or message.get("role") not in {"system", "user", "assistant"}
@@ -281,7 +284,9 @@ class ConversationMemory:
         current = turns[-1][0]
         query = current["content"]
         topic = _select_topic(query, history)
-        prompt = "\n".join(message["content"] for message in systems)
+        prompt = instruction if instruction is not None else "\n".join(
+            message["content"] for message in systems
+        )
         budget = min(_HISTORY_BUDGET, _REQUEST_BUDGET - reserved - _cost(prompt) - _cost(query) - 65)
         relevant = ""
         if topic is not None:
