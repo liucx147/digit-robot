@@ -1,0 +1,362 @@
+{
+  "dataset": "https://huggingface.co/datasets/CAiRE/ASCEND",
+  "config": "main",
+  "split": "test",
+  "language": "zh",
+  "license": "CC BY-SA 4.0",
+  "seed": 1209,
+  "audio": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "sample_width_bytes": 2,
+    "default_gap_seconds": 0.2
+  },
+  "cases": [
+    {
+      "id": "short-11",
+      "group": "短句",
+      "file": "short-11.wav",
+      "seconds": 3.2300625,
+      "inserted_pause_seconds": null,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        728
+      ],
+      "source_files": [
+        "ses3_spk17_L16343_16.0100_3.2300.wav"
+      ],
+      "sha256": "102aa4c676cf1f203fa50ae36d3c16dea9f5cd71a8cfcd3ec1fac3e5d2063a96"
+    },
+    {
+      "id": "short-12",
+      "group": "短句",
+      "file": "short-12.wav",
+      "seconds": 2.73,
+      "inserted_pause_seconds": null,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        864
+      ],
+      "source_files": [
+        "ses3_spk17_L16818_660.8000_2.7300.wav"
+      ],
+      "sha256": "20f570bf9e84f23d0ffb0946af5088fa5f003c74ef6c8f56496661a471334612"
+    },
+    {
+      "id": "short-13",
+      "group": "短句",
+      "file": "short-13.wav",
+      "seconds": 3.2,
+      "inserted_pause_seconds": null,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        883
+      ],
+      "source_files": [
+        "ses3_spk17_L16947_821.2000_3.2000.wav"
+      ],
+      "sha256": "1e37c75604a0f3aba6f2c5120ce7bd37ad24439d80a39508f2cee5c50c9c1415"
+    },
+    {
+      "id": "short-14",
+      "group": "短句",
+      "file": "short-14.wav",
+      "seconds": 2.64,
+      "inserted_pause_seconds": null,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        958
+      ],
+      "source_files": [
+        "ses3_spk17_L17206_1199.3400_2.6400.wav"
+      ],
+      "sha256": "de09290682326b9ee1cc066fb3720baa0532024e0fb61de5aa7a12d88f13ad8a"
+    },
+    {
+      "id": "short-21",
+      "group": "短句",
+      "file": "short-21.wav",
+      "seconds": 2.09,
+      "inserted_pause_seconds": null,
+      "session_id": 4,
+      "speaker_id": 17,
+      "source_rows": [
+        1123
+      ],
+      "source_files": [
+        "ses4_spk17_L22602_173.6000_2.0900.wav"
+      ],
+      "sha256": "4d5439e0dbbf6dfca348ad9cb8679923b6c5113082f672c1fe507f09e6b3aa9f"
+    },
+    {
+      "id": "short-22",
+      "group": "短句",
+      "file": "short-22.wav",
+      "seconds": 3.0,
+      "inserted_pause_seconds": null,
+      "session_id": 4,
+      "speaker_id": 17,
+      "source_rows": [
+        1211
+      ],
+      "source_files": [
+        "ses4_spk17_L22902_539.9800_3.0000.wav"
+      ],
+      "sha256": "64ba54bb454f44106558df0e5b55a1c91b762081ba738dad0bdbfc771d36eee9"
+    },
+    {
+      "id": "short-23",
+      "group": "短句",
+      "file": "short-23.wav",
+      "seconds": 3.112,
+      "inserted_pause_seconds": null,
+      "session_id": 4,
+      "speaker_id": 17,
+      "source_rows": [
+        1252
+      ],
+      "source_files": [
+        "ses4_spk17_L23038_714.7680_3.1120.wav"
+      ],
+      "sha256": "2cbc02b094f4034dfd9c5c8c412b60688659efddebcc0d95b7a932fa45331b92"
+    },
+    {
+      "id": "short-24",
+      "group": "短句",
+      "file": "short-24.wav",
+      "seconds": 3.3,
+      "inserted_pause_seconds": null,
+      "session_id": 4,
+      "speaker_id": 17,
+      "source_rows": [
+        1261
+      ],
+      "source_files": [
+        "ses4_spk17_L23057_740.9800_3.3000.wav"
+      ],
+      "sha256": "2f20c3f26931cbdd740efd95a282eaecf5e2e078a4e63324e6d0e6655e44a03f"
+    },
+    {
+      "id": "short-31",
+      "group": "短句",
+      "file": "short-31.wav",
+      "seconds": 2.4,
+      "inserted_pause_seconds": null,
+      "session_id": 1,
+      "speaker_id": 3,
+      "source_rows": [
+        212
+      ],
+      "source_files": [
+        "ses1_spk3_L6497_27.280_2.400.wav"
+      ],
+      "sha256": "93021f710b57338b5a41517b16d0f1201a13b3b4a86fc42fe42cd2abfa24952a"
+    },
+    {
+      "id": "short-32",
+      "group": "短句",
+      "file": "short-32.wav",
+      "seconds": 2.58,
+      "inserted_pause_seconds": null,
+      "session_id": 1,
+      "speaker_id": 3,
+      "source_rows": [
+        268
+      ],
+      "source_files": [
+        "ses1_spk3_L6613_205.440_2.580.wav"
+      ],
+      "sha256": "bb272c6db4a344a36513989f3f1ddfa3990c0e9df1786fef564895b1b9ccc4fc"
+    },
+    {
+      "id": "short-33",
+      "group": "短句",
+      "file": "short-33.wav",
+      "seconds": 2.94,
+      "inserted_pause_seconds": null,
+      "session_id": 1,
+      "speaker_id": 3,
+      "source_rows": [
+        333
+      ],
+      "source_files": [
+        "ses1_spk3_L6749_427.100_2.940.wav"
+      ],
+      "sha256": "9ef0dba5acf5769cb7cfa8231b636ca8f59ed29f6b75e08a81043f03cefa114a"
+    },
+    {
+      "id": "short-34",
+      "group": "短句",
+      "file": "short-34.wav",
+      "seconds": 2.98,
+      "inserted_pause_seconds": null,
+      "session_id": 1,
+      "speaker_id": 3,
+      "source_rows": [
+        334
+      ],
+      "source_files": [
+        "ses1_spk3_L6751_430.620_2.980.wav"
+      ],
+      "sha256": "f74fe24141653ff05cc6b335fb7ffd36af4968ca3e52413536f10d8510015504"
+    },
+    {
+      "id": "pause-01",
+      "group": "长句加停顿",
+      "file": "pause-01.wav",
+      "seconds": 21.42,
+      "inserted_pause_seconds": 2.2,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        726,
+        746,
+        749,
+        751,
+        752
+      ],
+      "source_files": [
+        "ses3_spk17_L16335_9.6600_2.2800.wav",
+        "ses3_spk17_L16429_115.0100_2.4100.wav",
+        "ses3_spk17_L16435_124.2000_5.9200.wav",
+        "ses3_spk17_L16439_138.0800_5.1300.wav",
+        "ses3_spk17_L16441_143.5600_2.8800.wav"
+      ],
+      "sha256": "366f79d843cb0d9c9d288daf93b1887bce34b06e36e94f3e0b0cba1fb9c6dba6"
+    },
+    {
+      "id": "pause-02",
+      "group": "长句加停顿",
+      "file": "pause-02.wav",
+      "seconds": 22.2399375,
+      "inserted_pause_seconds": 2.7,
+      "session_id": 4,
+      "speaker_id": 17,
+      "source_rows": [
+        1097,
+        1098,
+        1105,
+        1113,
+        1115
+      ],
+      "source_files": [
+        "ses4_spk17_L22494_52.6200_4.3600.wav",
+        "ses4_spk17_L22496_57.3600_5.0400.wav",
+        "ses4_spk17_L22516_76.3600_2.4800.wav",
+        "ses4_spk17_L22555_118.0600_2.9000.wav",
+        "ses4_spk17_L22559_123.8800_4.1600.wav"
+      ],
+      "sha256": "fcc2ff8179a2236ec2895979afb05c69a79fe92084f64e345d994a34f0a4edfa"
+    },
+    {
+      "id": "pause-03",
+      "group": "长句加停顿",
+      "file": "pause-03.wav",
+      "seconds": 22.8301875,
+      "inserted_pause_seconds": 2.2,
+      "session_id": 1,
+      "speaker_id": 3,
+      "source_rows": [
+        210,
+        221,
+        231,
+        234,
+        265,
+        315,
+        316,
+        322
+      ],
+      "source_files": [
+        "ses1_spk3_L6493_15.080_2.740.wav",
+        "ses1_spk3_L6515_47.140_2.340.wav",
+        "ses1_spk3_L6535_82.840_2.920.wav",
+        "ses1_spk3_L6545_96.430_2.610.wav",
+        "ses1_spk3_L6607_197.640_2.180.wav",
+        "ses1_spk3_L6713_356.040_2.240.wav",
+        "ses1_spk3_L6715_358.460_2.220.wav",
+        "ses1_spk3_L6727_381.400_2.180.wav"
+      ],
+      "sha256": "be982ab5be930b2756e7e8b221a1a790f85166d26ed833d066f9fa1d679338e9"
+    },
+    {
+      "id": "pause-04",
+      "group": "长句加停顿",
+      "file": "pause-04.wav",
+      "seconds": 25.489875,
+      "inserted_pause_seconds": 2.7,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        755,
+        800,
+        805,
+        808,
+        809,
+        819
+      ],
+      "source_files": [
+        "ses3_spk17_L16447_151.6600_4.2000.wav",
+        "ses3_spk17_L16603_371.9900_2.3700.wav",
+        "ses3_spk17_L16616_384.5600_2.9800.wav",
+        "ses3_spk17_L16622_391.8600_3.6600.wav",
+        "ses3_spk17_L16624_395.6400_4.3800.wav",
+        "ses3_spk17_L16651_436.5200_4.4000.wav"
+      ],
+      "sha256": "bf4b7fd0c966cf716a1c83464e1bc02d794895f864fd8e7252807d64c23f2046"
+    },
+    {
+      "id": "minute-01",
+      "group": "超过一分钟",
+      "file": "minute-01.wav",
+      "seconds": 66.2699375,
+      "inserted_pause_seconds": null,
+      "session_id": 3,
+      "speaker_id": 17,
+      "source_rows": [
+        820,
+        822,
+        825,
+        828,
+        830,
+        832,
+        834,
+        839,
+        851,
+        858,
+        867,
+        884,
+        893,
+        904,
+        906,
+        907,
+        914,
+        916
+      ],
+      "source_files": [
+        "ses3_spk17_L16653_441.0200_2.9200.wav",
+        "ses3_spk17_L16657_446.5600_3.2200.wav",
+        "ses3_spk17_L16673_462.7000_5.3200.wav",
+        "ses3_spk17_L16679_471.2700_2.6800.wav",
+        "ses3_spk17_L16683_476.2600_2.7400.wav",
+        "ses3_spk17_L16693_486.1000_2.3000.wav",
+        "ses3_spk17_L16697_492.2200_3.4700.wav",
+        "ses3_spk17_L16721_521.9000_2.1200.wav",
+        "ses3_spk17_L16770_599.4000_2.8200.wav",
+        "ses3_spk17_L16787_619.1700_3.6500.wav",
+        "ses3_spk17_L16834_681.5200_3.7700.wav",
+        "ses3_spk17_L16949_824.6600_3.2200.wav",
+        "ses3_spk17_L16969_851.3200_3.5200.wav",
+        "ses3_spk17_L17021_900.0200_4.8200.wav",
+        "ses3_spk17_L17025_906.5200_4.3400.wav",
+        "ses3_spk17_L17027_911.2400_4.3600.wav",
+        "ses3_spk17_L17065_944.4400_4.8000.wav",
+        "ses3_spk17_L17069_951.9400_2.8000.wav"
+      ],
+      "sha256": "6d76f63f58cf434eb6b530975b7d9239a81fb2e62fa8742fc0796f3d75a58481"
+    }
+  ]
+}
