@@ -25,6 +25,17 @@ bash scripts/run-v3.sh runtime --memory-model /absolute/path/to/bge-small-zh-v1.
 
 首音优先的配置由 Pipecat 按句提交文本给本地 Qwen3-TTS。LLM 以不超过 8 字的自然短句开头，首句完成后即可生成第一段音频。TTS 首块使用两个 codec 帧，每段音频起始最多裁去 60 ms 全零样本。5090 测试页以 `--eager-turns` 启动此配置。
 
+### 中英文语音顺接
+
+在现有 Qwen3-TTS 配置上启动候选模式。
+
+```bash
+bash scripts/run-v3.sh runtime --eager-turns --bilingual --smooth-replies \
+  --memory-model /absolute/path/to/bge-small-zh-v1.5
+```
+
+`--bilingual` 跟随当轮输入或用户指定的语言。`--smooth-replies` 沿用 Pipecat 首句聚合，合并很短的后续句，为同一轮固定播报语种和语气，并在独立合成段落的 PCM 接缝补足停顿。比较首音时使用同一批中英文录音，保留抢答和未完成轮次。
+
 ### CosyVoice3 双向流式试验
 
 另设本地 CosyVoice3 服务，使用 [CosyVoice](https://github.com/FunAudioLLM/CosyVoice) 及其 Matcha-TTS 子模块、`Fun-CosyVoice3-0.5B-2512` 权重和一份固定的参考音频。CosyVoice 安装在 TTS 环境中，Pipecat 环境只需现有 WebSocket 依赖。用本地模型目录启动服务，`PYTHONPATH` 包含本项目的 `src`、CosyVoice 仓库及 `third_party/Matcha-TTS`。

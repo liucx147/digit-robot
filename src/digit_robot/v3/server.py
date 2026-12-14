@@ -95,6 +95,7 @@ class V3Settings:
     protect_continuations: bool = False
     bilingual: bool = False
     max_sessions: int = 1
+    smooth_replies: bool = False
 
     def __post_init__(self):
         if not 1 <= self.max_sessions <= 32:
@@ -223,6 +224,7 @@ def _voice_worker(
             reply_id=lambda: expression.reply_id,
             bilingual=settings.bilingual,
             language_hint=language_hint,
+            smooth_replies=settings.smooth_replies,
         )
     worker = PipelineWorker(
         Pipeline([
@@ -540,6 +542,7 @@ def main():
     parser.add_argument("--tts-bistream", action="store_true")
     parser.add_argument("--protect-continuations", action="store_true")
     parser.add_argument("--bilingual", action="store_true")
+    parser.add_argument("--smooth-replies", action="store_true")
     parser.add_argument("--max-sessions", type=int, default=defaults.max_sessions)
     options = parser.parse_args()
     settings = V3Settings(
@@ -548,6 +551,7 @@ def main():
         eager_turns=options.eager_turns, tts_bistream=options.tts_bistream,
         protect_continuations=options.protect_continuations, bilingual=options.bilingual,
         max_sessions=options.max_sessions,
+        smooth_replies=options.smooth_replies,
     )
     uvicorn.run(create_app(settings, web_dir=options.web), host="127.0.0.1", port=options.port)
 

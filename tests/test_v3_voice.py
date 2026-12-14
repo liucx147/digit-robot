@@ -12,7 +12,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_tts_emits_pcm_before_http_response_finishes():
+@pytest.mark.parametrize("smooth_replies", [False, True])
+def test_tts_emits_pcm_before_http_response_finishes(smooth_replies):
     from digit_robot.v3.speech import LocalStreamingTTS
 
     class ResponseAudio(httpx.AsyncByteStream):
@@ -32,7 +33,7 @@ def test_tts_emits_pcm_before_http_response_finishes():
         async with httpx.AsyncClient(
             base_url="http://127.0.0.1:8091", transport=httpx.MockTransport(serve)
         ) as http:
-            tts = LocalStreamingTTS(http, model="local-test")
+            tts = LocalStreamingTTS(http, model="local-test", smooth_replies=smooth_replies)
             async with aclosing(tts.run_tts("你好。", "turn-1")) as audio:
                 first = await asyncio.wait_for(anext(audio), timeout=1)
                 assert first.audio == b"\x01\x02"
@@ -458,3 +459,66 @@ def test_local_asr_accepts_independent_streams_and_language_context(tmp_path, mo
                     "type": "final", "stream": stream, "sequence": 1,
                     "text": text, "language": language,
                 }
+
+
+def test_followup_aggregation_keeps_first_sentence_and_clears_on_interruption():
+    from digit_robot.v3.tts_reply import ReplySentenceAggregator
+
+    async def exercise():
+        aggregator = ReplySentenceAggregator(language="en")
+        first = [part.text async for part in aggregator.aggregate("Ask Dr. Chen about 3.14. Yes. ")]
+        assert first == ["Ask Dr. Chen about 3.14."]
+        followups = [part.text async for part in aggregator.aggregate("That changes the final result. OK. ")]
+        assert followups == ["Yes. That changes the final result."]
+        assert (await aggregator.flush()).text == "OK."
+
+        async for _ in aggregator.aggregate("First sentence. OK. Afterwards"):
+            pass
+        await aggregator.handle_interruption()
+        assert await aggregator.flush() is None
+        first = [part.text async for part in aggregator.aggregate("Understood. Next sentence")]
+        assert first == ["Understood."]
+
+    asyncio.run(exercise())
+
+
+def test_reply_join_fills_only_the_missing_pause():
+    from digit_robot.v3.tts_reply import ReplyAudio
+
+    reply = ReplyAudio("turn", "reply", "Chinese", "温和")
+    audible = b"\x00\x04" * 2_400
+    quiet_50ms = bytes(2_400)
+    assert reply.join(audible, 1.0) == (audible, True)
+    reply.note(audible + quiet_50ms, 1.0)
+    assert reply.join(quiet_50ms, 1.03) == (quiet_50ms, False)
+    reply.note(quiet_50ms, 1.03)
+    padded, joined = reply.join(audible, 1.08)
+    assert joined and padded == bytes(4_800) + audible
+    assert reply.join(audible, 1.35) == (audible, True)
+
+
+def test_smooth_reply_snapshots_language_and_style_per_turn():
+    from digit_robot.v3.speech import LocalStreamingTTS
+
+    async def exercise():
+        requests = []
+        style = "温和"
+
+        def serve(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x00\x04", headers={"content-type": "audio/pcm"})
+
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:8091", transport=httpx.MockTransport(serve),
+        ) as http:
+            tts = LocalStreamingTTS(http, model="local-test", bilingual=True,
+                                    instructions=lambda: style, smooth_replies=True)
+            assert [frame async for frame in tts.run_tts("First sentence.", "turn-1")]
+            style = "轻快"
+            assert [frame async for frame in tts.run_tts("测试术语。", "turn-1")]
+            assert [frame async for frame in tts.run_tts("下一轮。", "turn-2")]
+        assert [(r["voice"], r["language"], r["instructions"]) for r in requests] == [
+            ("vivian", "English", "温和"), ("vivian", "English", "温和"), ("vivian", "Chinese", "轻快"),
+        ]
+
+    asyncio.run(exercise())

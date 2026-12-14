@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
@@ -31,6 +32,8 @@ from pipecat.services.tts_service import TTSService, TextAggregationMode
 from pipecat.transcriptions.language import Language
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
+
+from .tts_reply import ReplyAudio, ReplySentenceAggregator
 
 
 def normalize_project_terms(text: str) -> str:
@@ -285,6 +288,7 @@ class LocalStreamingTTS(TTSService):
         reply_id: Callable[[], str | None] | None = None,
         bilingual: bool = False,
         language_hint: Callable[[], str] | None = None,
+        smooth_replies: bool = False,
     ):
         super().__init__(
             sample_rate=24_000,
@@ -300,6 +304,10 @@ class LocalStreamingTTS(TTSService):
         self._reply_id = reply_id
         self._bilingual = bilingual
         self._language_hint = language_hint
+        self._smooth_replies = smooth_replies
+        self._reply_audio: ReplyAudio | None = None
+        if smooth_replies:
+            self._text_aggregator = ReplySentenceAggregator(language=self.text_aggregation_language)
 
     def can_generate_metrics(self) -> bool:
         return True
@@ -312,6 +320,14 @@ class LocalStreamingTTS(TTSService):
                 language = "English"
             elif self._language_hint is not None:
                 language = self._language_hint()
+        instructions = self._instructions() if self._instructions is not None else ""
+        reply = None
+        if self._smooth_replies:
+            reply = self._reply_audio
+            if reply is None or (reply.context_id, reply.reply_id) != (context_id, reply_id):
+                reply = self._reply_audio = ReplyAudio(context_id, reply_id, language, instructions)
+            language, instructions = reply.language, reply.instructions
+        joining = reply is not None and reply.queued_until is not None
         request = {
             "model": self._model,
             "input": text,
@@ -322,7 +338,7 @@ class LocalStreamingTTS(TTSService):
             "stream": True,
             "initial_codec_chunk_frames": 2,
         }
-        if self._instructions is not None and (instructions := self._instructions()):
+        if instructions:
             request["instructions"] = instructions
         tail = b""
         # Qwen3-TTS starts with one silent codec frame. Keep some lead-in and
@@ -346,8 +362,15 @@ class LocalStreamingTTS(TTSService):
                     trim_bytes = trim_bytes - trimmed if leading_zeros == len(prefix) else 0
                     if trimmed == sample_end:
                         continue
+                    audio = pcm[trimmed:sample_end]
+                    if reply is not None:
+                        now = time.monotonic()
+                        if joining:
+                            audio, joined = reply.join(audio, now)
+                            joining = not joined
+                        reply.note(audio, now)
                     frame = TTSAudioRawFrame(
-                        audio=pcm[trimmed:sample_end], sample_rate=24_000, num_channels=1,
+                        audio=audio, sample_rate=24_000, num_channels=1,
                         context_id=context_id,
                     )
                     if reply_id is not None:
