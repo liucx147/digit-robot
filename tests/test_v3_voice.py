@@ -383,3 +383,78 @@ def test_v3_profiles_keep_approved_notes_isolated_and_delete_them(tmp_path):
         assert client.delete(f"/v3/profiles/{first}").status_code == 204
         assert client.get(f"/v3/profiles/{first}/note").status_code == 404
         assert client.post("/v3/sessions", json={"profile_id": first}).status_code == 404
+
+
+def test_v3_multi_session_admission_and_release():
+    from fastapi.testclient import TestClient
+    from digit_robot.v3.server import V3Settings, create_app
+
+    with TestClient(create_app(V3Settings(max_sessions=2))) as client:
+        a, b = (client.post("/v3/sessions") for _ in range(2))
+        assert a.status_code == b.status_code == 201
+        assert a.json()["session_id"] != b.json()["session_id"]
+        overloaded = client.post("/v3/sessions")
+        assert overloaded.status_code == 429
+        assert overloaded.headers["retry-after"] == "2"
+        assert client.delete(f'/v3/sessions/{a.json()["session_id"]}').status_code == 204
+        assert client.post("/v3/sessions").status_code == 201
+        assert client.post("/v3/sessions").status_code == 429
+
+
+def test_bilingual_tts_keeps_language_for_number_only_reply():
+    from digit_robot.v3.speech import LocalStreamingTTS, reply_language_hint
+
+    async def exercise():
+        def respond(request):
+            assert b'"language":"English"' in request.content
+            return httpx.Response(200, content=b"\x01\x02", headers={"content-type": "audio/pcm"})
+
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:8091", transport=httpx.MockTransport(respond),
+        ) as http:
+            tts = LocalStreamingTTS(http, model="local-test", bilingual=True, language_hint=lambda: (
+                reply_language_hint("请用英文只复述最后的数值")
+            ))
+            assert [frame async for frame in tts.run_tts("2.71", "turn")]
+
+    assert reply_language_hint("I said English earlier. Now answer in Chinese.") == "Chinese"
+    asyncio.run(exercise())
+
+
+def test_local_asr_accepts_independent_streams_and_language_context(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+    from digit_robot.v3.asr_server import create_app
+
+    class Model:
+        @classmethod
+        def LLM(cls, **kwargs):
+            return cls()
+
+        def init_streaming_state(self, *, language, chunk_size_sec, context=""):
+            return SimpleNamespace(language=language or "English", text="", context=context)
+
+        def streaming_transcribe(self, samples, state):
+            state.text = state.context or state.language
+
+        def finish_streaming_transcribe(self, state):
+            pass
+
+    monkeypatch.setitem(sys.modules, "qwen_asr", SimpleNamespace(Qwen3ASRModel=Model))
+    (tmp_path / "config.json").write_text("{}")
+    with TestClient(create_app(tmp_path, chunk_seconds=0.24, gpu_memory=0.2, max_streams=2)) as client:
+        with client.websocket_connect("/stream") as a, client.websocket_connect("/stream") as b:
+            a.send_json({"type": "start", "stream": 11, "language": "auto"})
+            b.send_json({"type": "start", "stream": 22, "context": "岚"})
+            for socket, stream, language, text in ((a, 11, "English", "English"), (b, 22, "Chinese", "岚")):
+                socket.send_bytes(bytes(7680))
+                assert socket.receive_json() == {
+                    "type": "partial", "stream": stream, "text": text, "language": language,
+                }
+                socket.send_json({"type": "final", "sequence": 1})
+                assert socket.receive_json() == {
+                    "type": "final", "stream": stream, "sequence": 1,
+                    "text": text, "language": language,
+                }

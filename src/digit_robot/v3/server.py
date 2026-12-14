@@ -22,6 +22,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregatorParams,
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
@@ -44,6 +45,10 @@ from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
     TurnAnalyzerUserTurnStopStrategy,
 )
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.utils.context.llm_context_summarization import (
+    LLMAutoContextSummarizationConfig,
+    LLMContextSummaryConfig,
+)
 from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
 
@@ -51,16 +56,27 @@ from ..voice import VoiceError
 from .bistream_tts import BistreamTTS
 from .components import AVATAR, AvatarProcessor, ExpressionProcessor
 from .memory import AuthorizedProfile, LocalMem0Index, Mem0MemoryProcessor, V3Profiles
-from .speech import LocalStreamingSTT, LocalStreamingTTS, StreamingSmartTurn
+from .speech import LocalStreamingSTT, LocalStreamingTTS, StreamingSmartTurn, reply_language_hint
 
 
 VOICE_SYSTEM_INSTRUCTION = (
-    "你是说普通话的数字人。先输出一行 JSON 数组 [情绪,风格,强度]，然后换行回答。"
-    "情绪选 happiness/sadness/anger/fear/surprise/disgust/neutral。"
-    "风格选 gentle/cheerful/calm/serious，强度为0到1。"
-    "正文用一个不超过8字的自然短句开头，以句号、问号或叹号结束。"
-    "需要时再补充，总计不超过80字，不用 Markdown。"
-    '\n示例：\n["neutral","calm",0.2]\n你好呀。有什么想聊的？'
+    "你是说普通话的数字人。先输出一行 JSON 数组 [情绪编号,风格编号,强度]，三项都是整数，再换行回答。"
+    "情绪编号：0高兴、1悲伤、2生气、3害怕、4惊讶、5厌恶、6中性。"
+    "风格编号：0温和、1轻快、2平和、3认真。强度取0到10。"
+    "正文不用 Markdown，最多80字。问做法时，先用8字内的短句说一个可执行的动作，再给具体步骤。"
+    "要一句文案时，遵守字数并直接说完整的一句。汇报开场白包含问候和汇报内容，用逗号连接。"
+    "其他答复也用8字内的短句开头。"
+)
+
+VOICE_EXAMPLES = (
+    (
+        "我今晚想练习回答追问，有什么方法？",
+        "[6,2,2]\n先练模拟问答。列三道可能的追问，每题限时三十秒回答。",
+    ),
+    (
+        "写一句简短的汇报开场白。",
+        "[6,2,2]\n各位好，我来汇报进展。",
+    ),
 )
 
 
@@ -76,8 +92,15 @@ class V3Settings:
     memory_dir: Path = Path("runs/v3/memory")
     eager_turns: bool = False
     tts_bistream: bool = False
+    protect_continuations: bool = False
+    bilingual: bool = False
+    max_sessions: int = 1
 
     def __post_init__(self):
+        if not 1 <= self.max_sessions <= 32:
+            raise ValueError("V3 max sessions must be between 1 and 32")
+        if self.bilingual and self.tts_bistream:
+            raise ValueError("Use local Qwen TTS for bilingual replies")
         for url, schemes in (
             (self.asr_url, {"ws", "wss"}),
             (self.llm_url, {"http", "https"}),
@@ -119,19 +142,50 @@ def _voice_worker(
         webrtc_connection=connection,
         params=TransportParams(audio_in_enabled=True, audio_out_enabled=True, audio_out_10ms_chunks=2),
     )
-    stt = LocalStreamingSTT(settings.asr_url, eager_turns=settings.eager_turns)
+    stt = LocalStreamingSTT(
+        settings.asr_url, eager_turns=settings.eager_turns,
+        bilingual=settings.bilingual, project_terms=settings.protect_continuations,
+    )
     stop: list[BaseUserTurnStopStrategy] = [
-        TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StreamingSmartTurn(stt)),
+        TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StreamingSmartTurn(
+            stt, protect_continuations=settings.protect_continuations,
+        )),
     ]
     if settings.eager_turns:
         stop.append(EagerUserTurnStopStrategy(match_policy=ExactMatch(), speculation_timeout=2.0))
-    context = LLMContext([{"role": "system", "content": VOICE_SYSTEM_INSTRUCTION}])
+    instruction = VOICE_SYSTEM_INSTRUCTION
+    if settings.protect_continuations:
+        instruction += ("角色名是岚。按最近的更正处理数字和否定，覆盖用户列出的条件。"
+                        "项目背景以已知事实为准。按用户要求的句数作答，首句计入总句数。")
+    if settings.bilingual:
+        instruction = instruction.replace("说普通话的数字人", "支持中英文的数字人", 1)
+        instruction += ("优先按本轮明确要求的语言回复，否则跟随本轮主要语言。"
+                        "英文用简明口语，第一个完整句尽量短，用户指定句数或长度时按其要求。")
+    messages = [{"role": "system", "content": instruction}]
+    for question, answer in VOICE_EXAMPLES:
+        messages.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
+    context = LLMContext(messages)
     aggregators = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
             vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.096, stop_secs=0.096)),
             user_turn_strategies=UserTurnStrategies(stop=stop),
-            user_turn_stop_timeout=4.0,
+            user_turn_stop_timeout=6.0 if settings.max_sessions > 1 else 4.0,
+            empty_user_turn=None,
+        ),
+        assistant_params=LLMAssistantAggregatorParams(
+            enable_auto_context_summarization=settings.protect_continuations,
+            auto_context_summarization_config=LLMAutoContextSummarizationConfig(
+                max_context_tokens=1300,
+                summary_config=LLMContextSummaryConfig(
+                    target_context_tokens=750, min_messages_after_summary=6,
+                    summarization_prompt=(
+                        "Summarize the conversation in its original languages. Preserve names, "
+                        "numbers, negations, constraints and the most recent correction. "
+                        "Preserve unresolved requests and references without adding facts."
+                    ),
+                ),
+            ) if settings.protect_continuations else None,
         ),
     )
     llm = OpenAILLMService(
@@ -146,6 +200,14 @@ def _voice_worker(
     async def send_business_event(event):
         await worker.rtvi.send_server_message(event)
 
+    def language_hint():
+        for message in reversed(context.get_messages()):
+            if isinstance(message, dict) and message.get("role") == "user":
+                prompt = message.get("content")
+                if isinstance(prompt, str):
+                    return reply_language_hint(prompt)
+        return "Chinese"
+
     expression = ExpressionProcessor()
     avatar = AvatarProcessor(session.session_id, send_business_event)
     memory = Mem0MemoryProcessor(session.profile, index)
@@ -159,6 +221,8 @@ def _voice_worker(
         tts = LocalStreamingTTS(
             tts_http, model=settings.tts_model, instructions=lambda: expression.instructions,
             reply_id=lambda: expression.reply_id,
+            bilingual=settings.bilingual,
+            language_hint=language_hint,
         )
     worker = PipelineWorker(
         Pipeline([
@@ -351,12 +415,15 @@ def create_app(settings: V3Settings, *, web_dir: Path | None = None) -> FastAPI:
     @app.post("/v3/sessions", status_code=201)
     async def open_session(data: OpenSession | None = None):
         async with session_lease:
-            if sessions:
-                previous = next(iter(sessions.values()))
-                if previous.task is not None or time.monotonic() - previous.created < 30:
+            now = time.monotonic()
+            for previous in tuple(sessions.values()):
+                if previous.task is None and now - previous.created >= 30:
+                    sessions.pop(previous.session_id, None)
+                    await previous.close()
+            if len(sessions) >= settings.max_sessions:
+                if settings.max_sessions == 1:
                     raise HTTPException(409, "A voice session is already active")
-                await previous.close()
-                sessions.pop(previous.session_id, None)
+                raise HTTPException(429, "Voice service is at capacity", headers={"Retry-After": "2"})
             async with profile_writes:
                 profile_id = data.profile_id if data else None
                 snapshot = None
@@ -471,11 +538,16 @@ def main():
     parser.add_argument("--memory-dir", type=Path, default=defaults.memory_dir)
     parser.add_argument("--eager-turns", action="store_true")
     parser.add_argument("--tts-bistream", action="store_true")
+    parser.add_argument("--protect-continuations", action="store_true")
+    parser.add_argument("--bilingual", action="store_true")
+    parser.add_argument("--max-sessions", type=int, default=defaults.max_sessions)
     options = parser.parse_args()
     settings = V3Settings(
         asr_url=options.asr_url, llm_url=options.llm_url, tts_url=options.tts_url,
         profiles_db=options.profiles_db, memory_model=options.memory_model, memory_dir=options.memory_dir,
         eager_turns=options.eager_turns, tts_bistream=options.tts_bistream,
+        protect_continuations=options.protect_continuations, bilingual=options.bilingual,
+        max_sessions=options.max_sessions,
     )
     uvicorn.run(create_app(settings, web_dir=options.web), host="127.0.0.1", port=options.port)
 

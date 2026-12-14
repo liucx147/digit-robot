@@ -215,7 +215,10 @@ function writeJson(method, data) {
 
 async function readJson(path, options) {
   const response = await fetch(path, options);
-  if (!response.ok) throw new Error('请求未完成');
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw Object.assign(new Error(data?.message ?? '请求未完成'), { code: data?.code });
+  }
   return response.json();
 }
 
@@ -259,8 +262,13 @@ function profileAction(action) {
     event.preventDefault();
     try {
       await action();
-    } catch {
-      element('profile-status').textContent = '档案操作失败，可重试。';
+    } catch (error) {
+      if (error.code === 'profile_exists') {
+        await refreshProfiles(element('profile').value).catch(() => {});
+        element('profile-status').textContent = '同名档案已存在，请在「选择档案」中选用。';
+      } else {
+        element('profile-status').textContent = error.code ? error.message : '档案操作失败，可重试。';
+      }
     }
   };
 }
@@ -308,6 +316,7 @@ element('connect').addEventListener('click', async () => {
     const profileId = element('profile').value || null;
     const response = await fetch('/v3/sessions', writeJson('POST', { profile_id: profileId }));
     if (response.status === 409) throw new Error('另一个页面的语音会话仍在使用，请先断开。');
+    if (response.status === 429) throw new Error('两路语音会话均在使用，请稍后重试。');
     if (!response.ok) throw new Error('无法建立会话');
     session = await response.json();
     const current = new PipecatClient({

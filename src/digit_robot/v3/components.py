@@ -21,6 +21,11 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from ..dialogue import validate_answer
 
 
+# Indices match the V3 voice prompt. Avatar events keep their named values.
+EMOTION_CODES = ("happiness", "sadness", "anger", "fear", "surprise", "disgust", "neutral")
+STYLE_CODES = ("gentle", "cheerful", "calm", "serious")
+
+
 AVATAR = {
     "asset_id": "solid-v2",
     "manifest_path": "/assets/avatar-manifest.json",
@@ -81,9 +86,19 @@ class ExpressionProcessor(FrameProcessor):
             else:
                 reply = reply[end:]
                 if isinstance(value, list) and len(value) == 3:
+                    emotion_value, style_value, strength = value
+                    if (
+                        all(type(item) is int for item in value)
+                        and 0 <= emotion_value < len(EMOTION_CODES)
+                        and 0 <= style_value < len(STYLE_CODES)
+                        and 0 <= strength <= 10
+                    ):
+                        emotion_value = EMOTION_CODES[emotion_value]
+                        style_value = STYLE_CODES[style_value]
+                        strength /= 10
                     value = {
-                        "user_emotion": value[0],
-                        "expression_intent": {"style": value[1], "intensity": value[2]},
+                        "user_emotion": emotion_value,
+                        "expression_intent": {"style": style_value, "intensity": strength},
                     }
                 try:
                     validated = validate_answer(json.dumps({**value, "reply": "校验"}))

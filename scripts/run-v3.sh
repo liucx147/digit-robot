@@ -13,7 +13,7 @@ case "${1:-}" in
     asr)
         exec "$envs/asr/bin/python" -m digit_robot.v3.asr_server \
             --model "$models/Qwen3-ASR-0.6B" --chunk-seconds "${V3_ASR_CHUNK_SECONDS:-0.24}" \
-            --gpu-memory "${V3_ASR_GPU_MEMORY:-0.16}"
+            --gpu-memory "${V3_ASR_GPU_MEMORY:-0.16}" --max-streams "${V3_ASR_MAX_STREAMS:-1}"
         ;;
     llm)
         exec "$envs/omni/bin/vllm" serve "$models/Qwen3.5-4B" \

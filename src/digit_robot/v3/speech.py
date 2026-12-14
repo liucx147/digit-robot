@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
@@ -30,6 +31,22 @@ from pipecat.services.tts_service import TTSService, TextAggregationMode
 from pipecat.transcriptions.language import Language
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
+
+
+def normalize_project_terms(text: str) -> str:
+    text = re.sub(r"((?:我们这个项目|这位数字人)(?:叫|名叫|叫做))蓝(?=[，。！？、\s]|$)", r"\1岚", text)
+    return re.sub(r"(项目名[是叫])蓝([，、\s]*山字头的)[蓝岚]", r"\1岚\2岚", text)
+
+
+def reply_language_hint(prompt: str) -> str:
+    explicit = re.findall(
+        r"(?:用|以)(中文|汉语|普通话|英文|英语)|\bin\s+(English|Chinese)\b",
+        prompt, flags=re.IGNORECASE,
+    )
+    if explicit:
+        requested = "".join(explicit[-1]).lower()
+        return "English" if requested in {"英文", "英语", "english"} else "Chinese"
+    return "English" if re.search(r"[A-Za-z]", prompt) and not re.search(r"[\u3400-\u9fff]", prompt) else "Chinese"
 
 
 class StreamingSpeechTurn:
@@ -73,6 +90,13 @@ class StreamingSpeechTurn:
         self._predicted = True
         return EagerTranscriptionFrame(frame.text, frame.user_id, frame.timestamp, language=frame.language)
 
+    def expects_continuation(self) -> bool:
+        if self._partial is None:
+            return False
+        text = self._partial.text.rstrip(" ，、：。！？,.!?…")
+        return bool(re.search(r"(?:但是|因为|例如|比如|以及|分别是|包括|第一点|[\s](?:because|and|but|including))$", text,
+                              flags=re.IGNORECASE))
+
     def withdraw_prediction(self) -> bool:
         predicted = self._predicted
         self._partial = None
@@ -81,18 +105,19 @@ class StreamingSpeechTurn:
 
     def transcript(
         self, kind: str, stream: int, sequence: int | None, text: str, user_id: str = "",
+        language: Language | None = Language.ZH,
     ) -> InterimTranscriptionFrame | TranscriptionFrame | None:
         if not self.active or stream != self.stream:
             return None
         timestamp = datetime.now(timezone.utc).isoformat()
         if kind == "partial" and text:
-            self._partial = InterimTranscriptionFrame(text, user_id, timestamp, language=Language.ZH)
+            self._partial = InterimTranscriptionFrame(text, user_id, timestamp, language=language)
             return self._partial
         if kind == "final" and sequence is not None and sequence == self._pending:
             self.reset()
             if text:
                 return TranscriptionFrame(
-                    text, user_id, timestamp, language=Language.ZH, finalized=True,
+                    text, user_id, timestamp, language=language, finalized=True,
                 )
         return None
 
@@ -100,7 +125,8 @@ class StreamingSpeechTurn:
 class LocalStreamingSTT(STTService):
     """Send continuous PCM to a resident Qwen3-ASR process off the frame loop."""
 
-    def __init__(self, url: str, *, eager_turns: bool = False):
+    def __init__(self, url: str, *, eager_turns: bool = False, bilingual: bool = False,
+                 project_terms: bool = False):
         super().__init__(
             sample_rate=16_000, audio_passthrough=True,
             settings=STTSettings(model="Qwen3-ASR-0.6B", language=Language.ZH),
@@ -108,6 +134,8 @@ class LocalStreamingSTT(STTService):
         )
         self._url = url
         self._eager_turns = eager_turns
+        self._bilingual = bilingual
+        self._project_terms = project_terms
         self._connection: ClientConnection | None = None
         self._failed = False
         self._sender: asyncio.Task | None = None
@@ -156,7 +184,10 @@ class LocalStreamingSTT(STTService):
                 await self.push_frame(UserTurnResponseCancelFrame())
             stream = self._turn.start_speech()
             if stream is not None:
-                await self._enqueue(json.dumps({"type": "start", "stream": stream}))
+                command = {"type": "start", "stream": stream}
+                if self._bilingual:
+                    command["language"] = "auto"
+                await self._enqueue(json.dumps(command))
                 while self._preroll:
                     await self._enqueue(self._preroll.popleft())
         await super().process_frame(frame, direction)
@@ -186,9 +217,15 @@ class LocalStreamingSTT(STTService):
         try:
             async for raw in connection:
                 message = json.loads(raw)
+                text = message["text"]
+                if self._project_terms:
+                    text = normalize_project_terms(text)
                 frame = self._turn.transcript(
                     message["type"], message["stream"], message.get("sequence"),
-                    message["text"], self._user_id,
+                    text, self._user_id,
+                    {"English": Language.EN, "Chinese": Language.ZH}.get(
+                        message.get("language"), None if self._bilingual else Language.ZH
+                    ),
                 )
                 if frame is not None:
                     await self.push_frame(frame)
@@ -201,10 +238,11 @@ class LocalStreamingSTT(STTService):
 class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
     """Ask for a final STT result after the local turn analyzer confirms an end."""
 
-    def __init__(self, stt: LocalStreamingSTT):
+    def __init__(self, stt: LocalStreamingSTT, *, protect_continuations: bool = False):
         super().__init__(params=SmartTurnParams(stop_secs=0.80))
         self._stt = stt
         self._silence_end = False
+        self._protect_continuations = protect_continuations
 
     def _predict_endpoint(self, audio_array: np.ndarray) -> dict[str, Any]:
         result = super()._predict_endpoint(audio_array)
@@ -213,6 +251,9 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
         return result
 
     def append_audio(self, buffer: bytes, is_speech: bool) -> EndOfTurnState:
+        # Only extend the fallback when streamed text ends with a continuation cue.
+        if self._protect_continuations:
+            self._stop_ms = 1300 if self._stt._turn.expects_continuation() else 800
         result = super().append_audio(buffer, is_speech)
         self._silence_end = result == EndOfTurnState.COMPLETE
         return result
@@ -223,6 +264,8 @@ class StreamingSmartTurn(LocalSmartTurnAnalyzerV3):
             await self._stt.finalize()
             return EndOfTurnState.COMPLETE, None
         await self._stt.predict_end()
+        if self._protect_continuations and self._stt._turn.expects_continuation():
+            return EndOfTurnState.INCOMPLETE, None
         state, metrics = await super().analyze_end_of_turn()
         if state == EndOfTurnState.COMPLETE:
             await self._stt.finalize()
@@ -240,30 +283,40 @@ class LocalStreamingTTS(TTSService):
         voice: str = "vivian",
         instructions: Callable[[], str] | None = None,
         reply_id: Callable[[], str | None] | None = None,
+        bilingual: bool = False,
+        language_hint: Callable[[], str] | None = None,
     ):
         super().__init__(
             sample_rate=24_000,
             text_aggregation_mode=TextAggregationMode.SENTENCE,
             push_start_frame=True,
             push_stop_frames=True,
-            settings=TTSSettings(model=model, voice=voice, language=Language.ZH),
+            settings=TTSSettings(model=model, voice=voice, language=Language.EN if bilingual else Language.ZH),
         )
         self._http = http
         self._model = model
         self._voice = voice
         self._instructions = instructions
         self._reply_id = reply_id
+        self._bilingual = bilingual
+        self._language_hint = language_hint
 
     def can_generate_metrics(self) -> bool:
         return True
 
     async def run_tts(self, text: str, context_id: str) -> AsyncIterator[TTSAudioRawFrame]:
         reply_id = self._reply_id() if self._reply_id is not None else None
+        language = "Chinese"
+        if self._bilingual and not re.search(r"[\u3400-\u9fff]", text):
+            if re.search(r"[A-Za-z]", text):
+                language = "English"
+            elif self._language_hint is not None:
+                language = self._language_hint()
         request = {
             "model": self._model,
             "input": text,
             "voice": self._voice,
-            "language": "Chinese",
+            "language": language,
             "task_type": "CustomVoice",
             "response_format": "pcm",
             "stream": True,

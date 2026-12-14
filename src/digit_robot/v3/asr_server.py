@@ -12,7 +12,8 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 
-def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> FastAPI:
+def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float,
+               max_streams: int = 1) -> FastAPI:
     if not model_path.joinpath("config.json").is_file():
         raise ValueError("A complete local Qwen3-ASR model directory is required")
     if not 0.08 <= chunk_seconds <= 2:
@@ -20,7 +21,24 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
-    busy = asyncio.Lock()
+    if not 1 <= max_streams <= 32:
+        raise ValueError("ASR max streams must be between 1 and 32")
+    slots = asyncio.Semaphore(max_streams)
+    inference = asyncio.Lock()
+    chunk_bytes = round(16_000 * chunk_seconds) * 2
+
+    async def infer(method, *args, **kwargs):
+        async with asyncio.timeout(3):
+            await inference.acquire()
+        try:
+            task = asyncio.create_task(asyncio.to_thread(method, *args, **kwargs))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        finally:
+            inference.release()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -43,16 +61,17 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
 
     @app.websocket("/stream")
     async def stream(socket: WebSocket):
-        if busy.locked():
+        if slots.locked():
             await socket.close(code=1013)
             return
-        async with busy:
+        async with slots:
             await socket.accept()
             model = app.state.model
             state = None
             stream_id = 0
             bytes_received = 0
             last_partial = ""
+            pending_pcm = bytearray()
             try:
                 while True:
                     event = await socket.receive()
@@ -67,12 +86,17 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
                         if bytes_received > 60 * 32_000:
                             await socket.close(code=1009)
                             return
-                        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-                        await asyncio.to_thread(model.streaming_transcribe, samples, state)
+                        pending_pcm.extend(pcm)
+                        if len(pending_pcm) < chunk_bytes:
+                            continue
+                        samples = np.frombuffer(pending_pcm, dtype="<i2").astype(np.float32) / 32768.0
+                        pending_pcm.clear()
+                        await infer(model.streaming_transcribe, samples, state)
                         if state.text and state.text != last_partial:
                             last_partial = state.text
                             await socket.send_json(
-                                {"type": "partial", "stream": stream_id, "text": last_partial}
+                                {"type": "partial", "stream": stream_id, "text": last_partial,
+                                 "language": state.language}
                             )
                         continue
 
@@ -81,18 +105,32 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
                         kind = command["type"]
                         if kind == "start":
                             stream_id = int(command["stream"])
-                            state = model.init_streaming_state(
-                                language="Chinese", chunk_size_sec=chunk_seconds,
+                            language = {"zh": "Chinese", "en": "English", "auto": None}[
+                                command.get("language", "zh")
+                            ]
+                            context = command.get("context", "")
+                            if not isinstance(context, str) or len(context) > 256:
+                                raise ValueError("Invalid STT terminology context")
+                            state = await infer(
+                                model.init_streaming_state, context=context, language=language,
+                                chunk_size_sec=chunk_seconds,
                             )
                             bytes_received = 0
                             last_partial = ""
+                            pending_pcm.clear()
                         elif kind == "reset":
                             state = None
+                            pending_pcm.clear()
                         elif kind == "final" and state is not None:
-                            await asyncio.to_thread(model.finish_streaming_transcribe, state)
+                            if pending_pcm:
+                                samples = np.frombuffer(pending_pcm, dtype="<i2").astype(np.float32) / 32768.0
+                                pending_pcm.clear()
+                                await infer(model.streaming_transcribe, samples, state)
+                            await infer(model.finish_streaming_transcribe, state)
                             await socket.send_json({
                                 "type": "final", "stream": stream_id,
                                 "sequence": int(command["sequence"]), "text": state.text,
+                                "language": state.language,
                             })
                         else:
                             raise ValueError("Unknown or out-of-order STT command")
@@ -101,6 +139,8 @@ def create_app(model_path: Path, *, chunk_seconds: float, gpu_memory: float) -> 
                         return
             except WebSocketDisconnect:
                 return
+            except TimeoutError:
+                await socket.close(code=1013)
 
     return app
 
@@ -111,9 +151,11 @@ def main():
     parser.add_argument("--port", type=int, default=8092)
     parser.add_argument("--chunk-seconds", type=float, default=0.24)
     parser.add_argument("--gpu-memory", type=float, default=0.16)
+    parser.add_argument("--max-streams", type=int, default=1)
     args = parser.parse_args()
     uvicorn.run(
-        create_app(args.model, chunk_seconds=args.chunk_seconds, gpu_memory=args.gpu_memory),
+        create_app(args.model, chunk_seconds=args.chunk_seconds, gpu_memory=args.gpu_memory,
+                   max_streams=args.max_streams),
         host="127.0.0.1", port=args.port, ws_max_size=65_536,
     )
 
